@@ -295,7 +295,7 @@ pub fn all_binding_groups() -> Vec<KeyGroup> {
                 KeyBinding::new("Esc", "Clear the active status filter"),
                 KeyBinding::new("c", "Focus commit message / commit"),
                 KeyBinding::new("Enter / Ctrl+s", "Commit (in commit input)"),
-                KeyBinding::new("Tab", "Commit input: pick a recent message"),
+                KeyBinding::new("Tab", "Commit input: pick a recent message (yours first)"),
                 KeyBinding::new("u", "Update working copy (svn update)"),
                 KeyBinding::new("s", "Switch working copy to another branch (svn switch)"),
             ],

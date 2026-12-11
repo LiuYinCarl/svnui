@@ -1,8 +1,8 @@
 //! Parsers for `svn status` / `svn log` / `svn blame` / `svn diff` output.
 
 use super::models::{
-    BlameLine, ConflictDetails, DiffLine, DiffLineKind, LogEntry, ParsedDiff, PreparedDiff,
-    RemoteStatus, RemoteStatusEntry, StatusEntry, SvnInfo,
+    BlameLine, ConflictDetails, Credential, DiffLine, DiffLineKind, LogEntry, ParsedDiff,
+    PreparedDiff, RemoteStatus, RemoteStatusEntry, StatusEntry, SvnInfo,
 };
 
 /// Directory names from `svn list` output.
@@ -778,6 +778,53 @@ pub fn parse_diff_content(content: &str) -> PreparedDiff {
     }
 }
 
+/// Parse `svn auth` output into the cached credentials.
+///
+/// ```text
+/// Credential kind: svn.simple
+/// Authentication realm: <svn://127.0.0.1:3690> myrealm
+/// Password cache: keychain
+/// Username: alice
+/// ```
+///
+/// Blocks are separated by a blank line, but the parser only relies on the
+/// labels: a `Username:` closes the credential it belongs to, so the output
+/// shape of SSL server/client-certificate entries (no username) and the
+/// "cache is empty" summary line both degrade to an empty list. The labels
+/// are English because the svn layer pins `LC_MESSAGES=C`.
+pub fn parse_auth(output: &str) -> Vec<Credential> {
+    let mut out: Vec<Credential> = Vec::new();
+    let mut realm = String::new();
+    let mut username: Option<String> = None;
+    for line in output.lines() {
+        let line = line.trim_end();
+        if let Some(v) = line.strip_prefix("Authentication realm:") {
+            realm = v.trim().to_string();
+        } else if let Some(v) = line.strip_prefix("Username:") {
+            username = Some(v.trim().to_string());
+            flush_credential(&mut out, &mut realm, &mut username);
+        } else if line.trim().is_empty() {
+            flush_credential(&mut out, &mut realm, &mut username);
+        }
+    }
+    flush_credential(&mut out, &mut realm, &mut username);
+    out
+}
+
+/// Push the pending credential (if it has a non-empty username) and clear
+/// the block state.
+fn flush_credential(out: &mut Vec<Credential>, realm: &mut String, username: &mut Option<String>) {
+    if let Some(u) = username.take()
+        && !u.is_empty()
+    {
+        out.push(Credential {
+            realm: std::mem::take(realm),
+            username: u,
+        });
+    }
+    realm.clear();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -820,6 +867,42 @@ mod tests {
                 ("sub dir".to_string(), true),
             ]
         );
+    }
+
+    #[test]
+    fn parse_auth_reads_realm_and_username() {
+        // real `svn auth` shape: blocks separated by rules and blank lines,
+        // with extra fields (password cache) between realm and username
+        let out = "------------------------------------------------------------------------\n\
+            Credential kind: svn.simple\n\
+            Authentication realm: <https://svn.example.com:443> my repo\n\
+            Password cache: keychain\n\
+            Username: alice\n\
+            \n\
+            ------------------------------------------------------------------------\n\
+            Credential kind: svn.username\n\
+            Authentication realm: 1ade6360-ec55-45ac-9177-18cb56e17359\n\
+            Username: 张三李四王五\n";
+        let creds = parse_auth(out);
+        assert_eq!(creds.len(), 2, "{creds:?}");
+        assert_eq!(creds[0].realm, "<https://svn.example.com:443> my repo");
+        assert_eq!(creds[0].username, "alice");
+        assert_eq!(creds[1].realm, "1ade6360-ec55-45ac-9177-18cb56e17359");
+        assert_eq!(creds[1].username, "张三李四王五");
+    }
+
+    #[test]
+    fn parse_auth_ignores_certificates_and_empty_cache() {
+        // SSL server/client-certificate entries carry no `Username:` line
+        let certs = "Credential kind: svn.ssl.server\n\
+                     Hostname: svn.example.com:443\n\
+                     Valid from: Jan 1 00:00:00 2026 GMT\n\
+                     \n";
+        assert!(parse_auth(certs).is_empty());
+        // svn prints this (localized, but LC_MESSAGES=C) for an empty store
+        let empty = "Credentials cache in '/home/x/.subversion/auth' is empty\n";
+        assert!(parse_auth(empty).is_empty());
+        assert!(parse_auth("").is_empty());
     }
 
     #[test]

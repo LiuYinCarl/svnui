@@ -6,6 +6,7 @@
 pub mod app;
 pub mod components;
 pub mod diag;
+pub mod identity;
 pub mod ignore_filter;
 pub mod keys;
 pub mod popups;

@@ -9,7 +9,8 @@ pub mod parser;
 
 use crossbeam_channel::Sender;
 use models::{
-    BlameLine, ConflictDetails, LogEntry, PreparedDiff, RemoteStatus, StatusEntry, SvnInfo,
+    BlameLine, ConflictDetails, Credential, LogEntry, PreparedDiff, RemoteStatus, StatusEntry,
+    SvnInfo,
 };
 use parser::parse_diff_content;
 use std::cell::RefCell;
@@ -59,6 +60,10 @@ pub enum AsyncSvnNotification {
     Info(Result<SvnInfo, String>),
     /// `svn --version --quiet` output (startup version gate)
     Version(Result<String, String>),
+    /// Cached credentials from `svn auth`: lets the commit-message picker
+    /// tell the user's own commits apart. Fetched once after `Info`
+    /// (the realm→host match needs the repository URL).
+    Auth(Result<Vec<Credential>, String>),
     /// Repository overview for the info popup (global `i` key): local +
     /// remote HEAD info. Boxed: two SvnInfo would make the enum huge.
     RepoInfo(Result<Box<(SvnInfo, Option<SvnInfo>)>, String>),
@@ -336,6 +341,24 @@ impl Svn {
                 AsyncSvnNotification::Version(result)
             },
             |e| AsyncSvnNotification::Version(Err(e)),
+        );
+    }
+
+    /// List the client's cached authentication credentials (`svn auth`,
+    /// available since svn 1.9) so the app can tell which author is "me".
+    ///
+    /// Purely local (no network) and password-free: `--show-passwords` is
+    /// not passed, so a keychain-backed cache is not unlocked. A missing
+    /// `auth` subcommand (svn < 1.9) or an empty cache is not an error
+    /// for the user — it just leaves the own/other distinction off.
+    pub fn auth(&self) {
+        let cwd = self.cwd.clone();
+        self.spawn(
+            move || {
+                let result = Self::run_in(&cwd, &["auth"]).map(|text| parser::parse_auth(&text));
+                AsyncSvnNotification::Auth(result)
+            },
+            |e| AsyncSvnNotification::Auth(Err(e)),
         );
     }
 
@@ -2167,6 +2190,23 @@ mod tests {
             recv(&rx),
             AsyncSvnNotification::FileLog { result: Err(_), .. }
         ));
+    }
+
+    #[test]
+    fn auth_runs_locally_and_never_fails_the_app() {
+        let Some(repo) = TestRepo::new() else { return };
+        let (tx, rx) = unbounded();
+        Svn::new(repo.wc.clone(), tx).auth();
+        // `svn auth` reads the local credential cache only (no network).
+        // svn >= 1.9 succeeds; older clients report an unknown subcommand,
+        // which the app swallows (own/other marking is just unavailable).
+        match recv(&rx) {
+            AsyncSvnNotification::Auth(Ok(_)) => {}
+            AsyncSvnNotification::Auth(Err(e)) => {
+                assert!(e.to_lowercase().contains("auth"), "{e}");
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
     }
 
     #[test]

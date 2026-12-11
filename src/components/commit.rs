@@ -15,9 +15,37 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use tui_textarea::{CursorMove, CursorRenderMode, TextArea};
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 /// How many recent commit messages the Tab picker lists.
 pub const HISTORY_PICKER_LEN: usize = 10;
+
+/// How many revisions the picker scans for the user's own commits before
+/// filling the remaining slots with the newest messages. The app requests
+/// exactly this many revisions for the initial `svn log` page, so the
+/// picker and the log tab always cover the same window.
+pub const HISTORY_SCAN_LEN: usize = 100;
+
+/// Fixed width of the author column (display columns). A fixed column
+/// keeps the messages aligned without letting one very long account name
+/// eat the row; longer names are truncated with `…`.
+const AUTHOR_COL: usize = 10;
+
+/// One candidate for the Tab picker: a commit summary and its author.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HistoryEntry {
+    pub message: String,
+    pub author: String,
+}
+
+/// One row of the Tab picker.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HistoryRow {
+    pub message: String,
+    pub author: String,
+    /// The commit was authored by the current user (see [`set_me`])
+    pub own: bool,
+}
 
 pub struct CommitComponent {
     pub ctx: Context,
@@ -26,8 +54,14 @@ pub struct CommitComponent {
     pub focused: bool,
     /// Status hint, e.g. "3 staged · commit all".
     pub hint: String,
-    /// Recent commit messages (newest first), shown by the Tab picker
-    history: Vec<String>,
+    /// Scan window: the newest commit summaries with their authors
+    /// (newest first, at most [`HISTORY_SCAN_LEN`] entries)
+    history_raw: Vec<HistoryEntry>,
+    /// The author this client commits as, when it could be determined
+    me: Option<String>,
+    /// The rows the picker shows: own commits first, then the newest
+    /// messages filling up to [`HISTORY_PICKER_LEN`]
+    history: Vec<HistoryRow>,
     /// Whether the history picker is open
     history_open: bool,
     /// Selected row in the history picker
@@ -45,6 +79,8 @@ impl CommitComponent {
             textarea,
             focused: false,
             hint: String::new(),
+            history_raw: Vec::new(),
+            me: None,
             history: Vec::new(),
             history_open: false,
             history_sel: 0,
@@ -73,9 +109,30 @@ impl CommitComponent {
         self.textarea.set_lines(vec![String::new()], (0, 0));
     }
 
-    /// Replace the recent-message list (called when the log refreshes).
-    pub fn set_history(&mut self, messages: Vec<String>) {
-        self.history = messages.into_iter().take(HISTORY_PICKER_LEN).collect();
+    /// Replace the scan window from the latest `svn log` page (newest
+    /// first). The picker then recomputes its own-first rows.
+    pub fn set_history(&mut self, entries: Vec<HistoryEntry>) {
+        self.history_raw = entries.into_iter().take(HISTORY_SCAN_LEN).collect();
+        self.rebuild_history();
+    }
+
+    /// Tell the picker which author is the current user. `None` (the
+    /// author could not be determined) leaves every row unmarked, i.e.
+    /// the picker degrades to the plain newest-messages list.
+    pub fn set_me(&mut self, me: Option<String>) {
+        self.me = me.map(|m| m.trim().to_string()).filter(|m| !m.is_empty());
+        self.rebuild_history();
+    }
+
+    /// The rows the picker currently shows (own first).
+    pub fn history(&self) -> &[HistoryRow] {
+        &self.history
+    }
+
+    /// Recompute the displayed rows from the scan window and `me`, and
+    /// clamp a selection that no longer exists.
+    fn rebuild_history(&mut self) {
+        self.history = pick_history(&self.history_raw, self.me.as_deref(), HISTORY_PICKER_LEN);
         if self.history_sel >= self.history.len() {
             self.history_sel = self.history.len().saturating_sub(1);
         }
@@ -88,10 +145,11 @@ impl CommitComponent {
         }
     }
 
-    /// Fill the input with the selected history message and close the picker.
+    /// Fill the input with the selected history message and close the
+    /// picker. Only the message is inserted — never the author label.
     fn apply_history_selection(&mut self) {
-        if let Some(msg) = self.history.get(self.history_sel) {
-            self.textarea.set_lines(vec![msg.clone()], (0, 0));
+        if let Some(row) = self.history.get(self.history_sel) {
+            self.textarea.set_lines(vec![row.message.clone()], (0, 0));
             self.textarea.move_cursor(CursorMove::End);
         }
         self.history_open = false;
@@ -141,7 +199,7 @@ impl CommitComponent {
         let block = Block::default()
             .borders(Borders::ALL)
             .border_style(Style::default().fg(theme.popup_border))
-            .title("Recent commit messages");
+            .title("Recent commit messages (yours first)");
         let inner = block.inner(rect);
         f.render_widget(block, rect);
         let visible = (height - 2) as usize;
@@ -151,12 +209,25 @@ impl CommitComponent {
         } else {
             0
         };
+        // one fixed author column for every row, so messages line up
         let lines: Vec<Line> = self
             .history
             .iter()
             .skip(offset)
             .take(visible)
-            .map(|m| Line::from(Span::raw(m.clone())))
+            .map(|row| {
+                // own commits are the primary content (bright + bold),
+                // other people's rows are secondary (dim)
+                let style = if row.own {
+                    theme.history_own
+                } else {
+                    theme.history_other
+                };
+                Line::from(vec![
+                    Span::styled(author_prefix(&row.author, AUTHOR_COL), style),
+                    Span::styled(row.message.clone(), style),
+                ])
+            })
             .collect();
         let highlights = vec![(
             self.history_sel - offset,
@@ -166,6 +237,69 @@ impl CommitComponent {
         )];
         crate::ui::render_lines(f, inner, &lines, 0, &highlights);
     }
+}
+
+/// Pick the rows the Tab picker shows: the user's own commits first
+/// (newest first), then the newest remaining messages, up to `cap`.
+///
+/// `raw` is the scan window from the latest `svn log` page (newest first),
+/// so "recent" always means the same window the log tab loaded. When `me`
+/// is `None` — or no commit in the window matches it — the result is the
+/// plain newest-messages list the picker always showed.
+fn pick_history(raw: &[HistoryEntry], me: Option<&str>, cap: usize) -> Vec<HistoryRow> {
+    let is_own = |e: &HistoryEntry| matches!(me, Some(m) if e.author.trim() == m);
+    let mut rows: Vec<HistoryRow> = raw
+        .iter()
+        .filter(|e| is_own(e))
+        .take(cap)
+        .map(|e| HistoryRow {
+            message: e.message.clone(),
+            author: e.author.clone(),
+            own: true,
+        })
+        .collect();
+    for e in raw {
+        if rows.len() >= cap {
+            break;
+        }
+        if is_own(e) {
+            continue;
+        }
+        rows.push(HistoryRow {
+            message: e.message.clone(),
+            author: e.author.clone(),
+            own: false,
+        });
+    }
+    rows
+}
+
+/// Author prefix of a picker row: the name padded to `col` display
+/// columns, then two separator spaces, so the messages line up.
+fn author_prefix(author: &str, col: usize) -> String {
+    let name = truncate_to_width(author.trim(), col);
+    let pad = col.saturating_sub(UnicodeWidthStr::width(name.as_str()));
+    format!("{name}{}  ", " ".repeat(pad))
+}
+
+/// Truncate `s` to at most `max` display columns, ending in `…` when
+/// something was dropped (wide CJK characters count as two columns).
+fn truncate_to_width(s: &str, max: usize) -> String {
+    if UnicodeWidthStr::width(s) <= max {
+        return s.to_string();
+    }
+    let mut out = String::new();
+    let mut used = 0;
+    for ch in s.chars() {
+        let w = UnicodeWidthChar::width(ch).unwrap_or(0);
+        if used + w > max.saturating_sub(1) {
+            break;
+        }
+        out.push(ch);
+        used += w;
+    }
+    out.push('…');
+    out
 }
 
 impl DrawableComponent for CommitComponent {
@@ -314,6 +448,19 @@ mod tests {
         for ch in s.chars() {
             c.event(&ev(KeyCode::Char(ch))).unwrap();
         }
+    }
+
+    /// One picker candidate.
+    fn entry(message: &str, author: &str) -> HistoryEntry {
+        HistoryEntry {
+            message: message.to_string(),
+            author: author.to_string(),
+        }
+    }
+
+    /// History entries, e.g. `hist(&[("msg", "alice")])`.
+    fn hist(items: &[(&str, &str)]) -> Vec<HistoryEntry> {
+        items.iter().map(|(m, a)| entry(m, a)).collect()
     }
 
     /// Render the component and locate the cursor cell (the cell carrying the
@@ -496,7 +643,7 @@ mod tests {
     fn history_picker_swallows_char_keys() {
         let (mut c, q) = comp();
         c.focus();
-        c.set_history(vec!["one".to_string(), "two".to_string()]);
+        c.set_history(hist(&[("one", "alice"), ("two", "bob")]));
         c.event(&ev(KeyCode::Tab)).unwrap();
         // while the picker is open, plain chars neither insert text nor
         // reach the commit shortcuts — the picker is modal
@@ -520,11 +667,11 @@ mod tests {
     fn picker_shift_tab_does_not_move_selection() {
         let (mut c, _q) = comp();
         c.focus();
-        c.set_history(vec![
-            "one".to_string(),
-            "two".to_string(),
-            "three".to_string(),
-        ]);
+        c.set_history(hist(&[
+            ("one", "alice"),
+            ("two", "alice"),
+            ("three", "alice"),
+        ]));
         c.event(&ev(KeyCode::Tab)).unwrap();
         // plain Tab moves the selection down
         c.event(&ev(KeyCode::Tab)).unwrap();
@@ -549,11 +696,13 @@ mod tests {
     }
 
     #[test]
-    fn set_history_truncates_to_picker_len() {
+    fn set_history_keeps_the_scan_window_but_lists_picker_len() {
         let (mut c, _q) = comp();
-        c.set_history((0..25).map(|i| format!("m{i}")).collect());
+        c.set_history((0..250).map(|i| entry(&format!("m{i}"), "alice")).collect());
+        // the scan window is capped at 100, the visible list at 10
+        assert_eq!(c.history_raw.len(), HISTORY_SCAN_LEN);
         assert_eq!(c.history.len(), HISTORY_PICKER_LEN);
-        assert_eq!(c.history.last().unwrap(), "m9");
+        assert_eq!(c.history.last().unwrap().message, "m9");
         // a stale selection beyond the new (shorter) history is clamped
         c.focus();
         c.event(&ev(KeyCode::Tab)).unwrap();
@@ -561,11 +710,179 @@ mod tests {
             c.event(&ev(KeyCode::Down)).unwrap();
         }
         assert_eq!(c.history_sel, 9);
-        c.set_history(vec!["a".to_string(), "b".to_string(), "c".to_string()]);
+        c.set_history(hist(&[("a", "alice"), ("b", "alice"), ("c", "alice")]));
         assert_eq!(c.history_sel, 2);
         // Enter now fills the clamped selection, not an out-of-range one
         c.event(&ev(KeyCode::Enter)).unwrap();
         assert_eq!(c.text(), "c");
+    }
+
+    #[test]
+    fn own_commits_come_first_then_the_newest_others() {
+        let (mut c, _q) = comp();
+        // newest first, as `svn log` returns them
+        c.set_history(hist(&[
+            ("bob: newest", "bob"),
+            ("mine: one", "alice"),
+            ("bob: older", "bob"),
+            ("mine: two", "alice"),
+        ]));
+        c.set_me(Some("alice".into()));
+        let rows = c.history();
+        assert_eq!(
+            rows.iter().map(|r| r.message.as_str()).collect::<Vec<_>>(),
+            vec!["mine: one", "mine: two", "bob: newest", "bob: older"]
+        );
+        assert_eq!(
+            rows.iter().map(|r| r.own).collect::<Vec<_>>(),
+            vec![true, true, false, false]
+        );
+    }
+
+    #[test]
+    fn fewer_own_commits_are_filled_with_the_newest_others() {
+        let (mut c, _q) = comp();
+        // 100-revision window, only two commits are alice's
+        let raw: Vec<HistoryEntry> = (0..HISTORY_SCAN_LEN)
+            .map(|i| {
+                let author = if i == 40 || i == 90 { "alice" } else { "bob" };
+                entry(&format!("c{i}"), author)
+            })
+            .collect();
+        c.set_history(raw);
+        c.set_me(Some("alice".into()));
+        let rows = c.history();
+        assert_eq!(rows.len(), HISTORY_PICKER_LEN);
+        assert_eq!(rows[0].message, "c40");
+        assert_eq!(rows[1].message, "c90");
+        // filled with the newest others, in log order
+        assert_eq!(rows[2].message, "c0");
+        assert_eq!(rows[9].message, "c7");
+        assert!(rows[2..].iter().all(|r| !r.own));
+    }
+
+    #[test]
+    fn ten_own_commits_leave_no_room_for_others() {
+        let (mut c, _q) = comp();
+        let raw: Vec<HistoryEntry> = (0..30)
+            .map(|i| {
+                let author = if i % 3 == 0 { "alice" } else { "bob" };
+                entry(&format!("c{i}"), author)
+            })
+            .collect();
+        c.set_history(raw);
+        c.set_me(Some("alice".into()));
+        let rows = c.history();
+        assert_eq!(rows.len(), HISTORY_PICKER_LEN);
+        assert!(rows.iter().all(|r| r.own), "{rows:?}");
+        assert_eq!(rows[9].message, "c27");
+    }
+
+    #[test]
+    fn unknown_author_keeps_the_plain_newest_list() {
+        let (mut c, _q) = comp();
+        c.set_history(hist(&[("newest", "bob"), ("older", "carol")]));
+        // no author known: nothing is marked as own
+        c.set_me(None);
+        assert_eq!(
+            c.history()
+                .iter()
+                .map(|r| (r.message.as_str(), r.own))
+                .collect::<Vec<_>>(),
+            vec![("newest", false), ("older", false)]
+        );
+        // an author that never committed in the window behaves the same
+        c.set_me(Some("dave".into()));
+        assert!(c.history().iter().all(|r| !r.own));
+        // a blank author is treated as unknown, not as a match
+        c.set_me(Some("   ".into()));
+        assert!(c.history().iter().all(|r| !r.own));
+    }
+
+    #[test]
+    fn authors_are_compared_after_trimming() {
+        let (mut c, _q) = comp();
+        c.set_history(hist(&[("mine", " alice ")]));
+        c.set_me(Some("alice".into()));
+        assert!(c.history()[0].own);
+        c.set_history(hist(&[("mine", "alice")]));
+        c.set_me(Some(" alice ".into()));
+        assert!(c.history()[0].own);
+    }
+
+    #[test]
+    fn selecting_a_row_fills_the_message_only() {
+        let (mut c, _q) = comp();
+        c.focus();
+        c.set_history(hist(&[("fix: the bug", "alice")]));
+        c.set_me(Some("alice".into()));
+        c.event(&ev(KeyCode::Tab)).unwrap();
+        c.event(&ev(KeyCode::Enter)).unwrap();
+        // the author label is a display-only column
+        assert_eq!(c.text(), "fix: the bug");
+        assert!(!c.text().contains("alice"));
+    }
+
+    #[test]
+    fn picker_draws_own_and_other_rows_in_their_own_colors() {
+        let (mut c, _q) = comp();
+        c.focus();
+        c.set_history(hist(&[("mine msg", "alice"), ("their msg", "bob")]));
+        c.set_me(Some("alice".into()));
+        c.event(&ev(KeyCode::Tab)).unwrap();
+        // bar at y=6 with 3 rows of picker above it
+        let t = ts::render(40, 10, |f| {
+            c.draw(f, Rect::new(0, 6, 40, 3)).unwrap();
+        });
+        let buf = t.backend().buffer();
+        let theme = Theme::default();
+        // rows start under the picker's top border, author first
+        assert_eq!(buf[(1, 3)].symbol(), "a");
+        assert_eq!(buf[(1, 3)].fg, theme.history_own.fg.unwrap());
+        assert_eq!(buf[(1, 4)].symbol(), "b");
+        assert_eq!(buf[(1, 4)].fg, theme.history_other.fg.unwrap());
+        // the author column is fixed at AUTHOR_COL (10) display columns,
+        // so both messages start at the same x (1 + 10 + 2)
+        assert_eq!(buf[(13, 3)].symbol(), "m");
+        assert_eq!(buf[(13, 4)].symbol(), "t");
+        let s = ts::dump(&t);
+        assert!(s.contains("alice       mine msg"), "{s}");
+        assert!(s.contains("bob         their msg"), "{s}");
+    }
+
+    #[test]
+    fn long_author_names_are_truncated_to_the_column_width() {
+        let (mut c, _q) = comp();
+        c.focus();
+        c.set_history(hist(&[("msg", "a-very-long-account-name")]));
+        c.set_me(Some("a-very-long-account-name".into()));
+        c.event(&ev(KeyCode::Tab)).unwrap();
+        let t = ts::render(40, 10, |f| {
+            c.draw(f, Rect::new(0, 6, 40, 3)).unwrap();
+        });
+        let s = ts::dump(&t);
+        // capped at AUTHOR_COL (10) columns with an ellipsis, so the
+        // message stays on screen
+        assert!(s.contains("a-very-lo…  msg"), "{s}");
+    }
+
+    #[test]
+    fn picker_survives_a_narrow_bar_and_wide_text() {
+        let (mut c, _q) = comp();
+        c.focus();
+        c.set_history(hist(&[("很长的提交信息很长", "alice")]));
+        c.set_me(Some("alice".into()));
+        c.event(&ev(KeyCode::Tab)).unwrap();
+        // 18 columns: the fixed author column plus the first message chars
+        // fit; the rest is clipped at the right edge, never wrapped onto
+        // the commit bar or pressed into the border
+        let t = ts::render(18, 9, |f| {
+            c.draw(f, Rect::new(0, 4, 18, 4)).unwrap();
+        });
+        let s = ts::dump(&t);
+        assert!(s.contains("alice"), "{s}");
+        assert!(s.contains("很"), "{s}");
+        assert!(s.contains("[Enter]"), "{s}");
     }
 
     #[test]
@@ -621,7 +938,11 @@ mod tests {
     fn history_picker_keeps_selection_visible() {
         let (mut c, _q) = comp();
         c.focus();
-        c.set_history((0..10).map(|i| format!("msg{i}")).collect());
+        c.set_history(
+            (0..10)
+                .map(|i| entry(&format!("msg{i}"), "alice"))
+                .collect(),
+        );
         c.event(&ev(KeyCode::Tab)).unwrap();
         // select msg5; with only 3 visible rows the picker must scroll
         for _ in 0..5 {
@@ -641,7 +962,7 @@ mod tests {
     fn tab_opens_history_picker_and_enter_fills() {
         let (mut c, _q) = comp();
         c.focus();
-        c.set_history(vec!["fix: first".to_string(), "feat: second".to_string()]);
+        c.set_history(hist(&[("fix: first", "alice"), ("feat: second", "alice")]));
         // Tab opens the picker
         c.event(&ev(KeyCode::Tab)).unwrap();
         // navigate down and fill with the second message
@@ -660,7 +981,7 @@ mod tests {
         // empty history: Tab is still consumed (focus must not jump away)
         c.event(&ev(KeyCode::Tab)).unwrap();
         assert!(c.focused);
-        c.set_history(vec!["only".to_string()]);
+        c.set_history(hist(&[("only", "alice")]));
         c.event(&ev(KeyCode::Tab)).unwrap();
         // Esc closes without filling
         c.event(&ev(KeyCode::Esc)).unwrap();
@@ -674,7 +995,8 @@ mod tests {
     fn history_picker_draws_above_commit_bar() {
         let (mut c, _q) = comp();
         c.focus();
-        c.set_history(vec!["历史消息一".to_string(), "history two".to_string()]);
+        c.set_history(hist(&[("历史消息一", "张三"), ("history two", "bob")]));
+        c.set_me(Some("张三".into()));
         c.event(&ev(KeyCode::Tab)).unwrap();
         let terminal = ts::render(60, 20, |f| {
             c.draw(f, Rect::new(0, 17, 60, 3)).unwrap();

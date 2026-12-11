@@ -2,7 +2,9 @@
 //! Modeled on gitui's `App` + `Gitui`.
 
 use crate::components::{
-    Context, DrawableComponent, diff_view,
+    Context, DrawableComponent,
+    commit::{HISTORY_SCAN_LEN, HistoryEntry},
+    diff_view,
     file_log::FileLogPopup,
     ignore_editor::{self, IgnoreEditor},
     log::{self, LogComponent},
@@ -17,7 +19,8 @@ use crate::queue::{ConfirmAction, InternalEvent, NeedsUpdate, Queue, Tab};
 use crate::status::StatusTab;
 use crate::strings::MSG;
 use crate::svn::models::{
-    BlameLine, ConflictDetails, LogEntry, PreparedDiff, RemoteStatus, RemoteStatusEntry, SvnInfo,
+    BlameLine, ConflictDetails, Credential, LogEntry, PreparedDiff, RemoteStatus,
+    RemoteStatusEntry, SvnInfo,
 };
 use crate::svn::{AsyncSvnNotification, Svn};
 use crate::ui;
@@ -171,6 +174,14 @@ fn update_preview_message(status: &RemoteStatus, wc: &str, local_rev: Option<u64
     out
 }
 
+/// Revision created by a successful `svn commit` (`Committed revision
+/// 42.`). The output is English because the svn layer pins
+/// `LC_MESSAGES=C`.
+fn committed_revision(output: &str) -> Option<u64> {
+    let rest = output.split_once("Committed revision ")?.1;
+    rest.split('.').next()?.trim().parse().ok()
+}
+
 /// Display name of a patch file path.
 fn patch_name(path: &std::path::Path) -> String {
     path.file_name()
@@ -290,6 +301,16 @@ pub struct App {
     /// Running working-copy mutation (label + start time), shown in the
     /// status bar so a long update/commit is not just a spinner.
     operation: Option<(String, Instant)>,
+    /// Cached `svn auth` credentials (fetched once after `svn info`);
+    /// `None` while the request is in flight or when it was never issued
+    auth_creds: Option<Vec<Credential>>,
+    /// Revision created by the last successful commit: its author is
+    /// therefore this client's account, which lets `me` be learned when
+    /// the credential cache reveals nothing
+    learn_author_from: Option<u64>,
+    /// The SVN author this client commits as, used by the commit-message
+    /// picker to separate the user's own commits from everyone else's
+    pub me: Option<String>,
 }
 
 impl App {
@@ -333,6 +354,9 @@ impl App {
             pending_removes: std::collections::VecDeque::new(),
             update_preview_pending: false,
             operation: None,
+            auth_creds: None,
+            learn_author_from: None,
+            me: None,
         }
     }
 
@@ -714,7 +738,7 @@ impl App {
                     self.pending += 1;
                 }
                 if flags.contains(NeedsUpdate::LOG) {
-                    self.svn.log(50);
+                    self.svn.log(HISTORY_SCAN_LEN);
                     self.pending += 1;
                 }
             }
@@ -749,7 +773,7 @@ impl App {
                         // the entries are non-contiguous search results;
                         // reload the plain log so pagination cannot append
                         // pages onto a gapped, fake full history
-                        self.svn.log(50);
+                        self.svn.log(HISTORY_SCAN_LEN);
                         self.pending += 1;
                     }
                 }
@@ -1293,8 +1317,13 @@ impl App {
                     self.ignore.set_root(&self.ignore_root());
                     self.status.tree.set_root(self.cwd.clone());
                     self.svn.status();
-                    self.svn.log(50);
-                    self.pending += 2;
+                    self.svn.log(HISTORY_SCAN_LEN);
+                    // cached credentials: the realm→host match needs the
+                    // repository URL, so this cannot run before the info
+                    self.svn.auth();
+                    self.pending += 3;
+                    // credentials may have arrived first (tests, races)
+                    self.resolve_me();
                 }
                 Err(e) => {
                     let msg = format!("{}\n{e}", MSG.no_working_copy);
@@ -1302,6 +1331,13 @@ impl App {
                     self.show_error(msg);
                 }
             },
+            AsyncSvnNotification::Auth(result) => {
+                // a failed `svn auth` (svn < 1.9 has no such subcommand, or
+                // an unreadable cache) is not a user-visible error: the
+                // picker simply cannot tell own from other commits
+                self.auth_creds = Some(result.unwrap_or_default());
+                self.resolve_me();
+            }
             AsyncSvnNotification::Status(id, result) => {
                 // two concurrent `svn status` runs can finish out of
                 // order; an older snapshot must not overwrite newer state
@@ -1431,15 +1467,23 @@ impl App {
                 match result {
                     Ok(entries) => {
                         // keep the commit input's Tab picker stocked with the
-                        // most recent commit messages
-                        let history: Vec<String> = entries
+                        // most recent commit messages (and their authors, so
+                        // the picker can put the user's own commits first)
+                        let history: Vec<HistoryEntry> = entries
                             .iter()
-                            .map(|e| e.summary())
-                            .filter(|s| !s.is_empty())
+                            .map(|e| HistoryEntry {
+                                message: e.summary(),
+                                author: e.author.clone(),
+                            })
+                            .filter(|h| !h.message.is_empty())
                             .collect();
                         self.status.commit.set_history(history);
+                        // a log page containing our own new commit is the
+                        // most reliable identity signal there is
+                        self.learn_author(&entries);
                         self.log.clear_search();
                         self.log.update(entries);
+                        self.resolve_me();
                     }
                     Err(e) => {
                         // leave the log tab out of its Loading state (the
@@ -1452,7 +1496,7 @@ impl App {
             AsyncSvnNotification::LogSearch { pattern, result } => {
                 // one thread per op: results can arrive out of order, and
                 // a full-history search is usually slower than a plain
-                // `log -l 50`. A result whose pattern no longer matches the
+                // `log -l 100`. A result whose pattern no longer matches the
                 // active search (refresh/Esc or a newer search superseded
                 // it) must not overwrite the current list.
                 if self.log.search_pattern() != Some(pattern.as_str()) {
@@ -1739,7 +1783,7 @@ impl App {
                     // previous branch's revisions when opened
                     self.svn.refresh_info();
                     self.svn.status();
-                    self.svn.log(50);
+                    self.svn.log(HISTORY_SCAN_LEN);
                     self.pending += 3;
                 }
                 Err(e) => self.show_error(format!("svn switch: {e}")),
@@ -1749,6 +1793,9 @@ impl App {
                 // transient `svn info` failure must not kill the app
                 if let Ok(info) = result {
                     self.svn_info = Some(info);
+                    // the repository URL may be new with this info: retry
+                    // the author resolution if it is still unknown
+                    self.resolve_me();
                 }
             }
             AsyncSvnNotification::Commit(result) => match result {
@@ -1756,13 +1803,19 @@ impl App {
                     self.status.clear_staged();
                     self.status.commit.clear();
                     self.status.commit.unfocus();
+                    // the new revision's author is definitively this
+                    // client's account: remember the revision so the
+                    // picker can learn `me` from the log refresh below
+                    if let Some(rev) = committed_revision(&out) {
+                        self.learn_author_from = Some(rev);
+                    }
                     self.show_output("svn commit".to_string(), &out);
                     self.refresh_after_op();
                     // the commit input's Tab picker is fed from the log —
                     // refresh it so the new commit shows up there too
                     // (refresh_after_op only reloads the log in the log tab)
                     if self.active_tab != Tab::Log {
-                        self.svn.log(50);
+                        self.svn.log(HISTORY_SCAN_LEN);
                         self.pending += 1;
                     }
                 }
@@ -1860,8 +1913,58 @@ impl App {
         self.svn.status();
         self.pending += 1;
         if self.active_tab == Tab::Log {
-            self.svn.log(50);
+            self.svn.log(HISTORY_SCAN_LEN);
             self.pending += 1;
+        }
+    }
+
+    /// Resolve the author this client commits as, once the cached
+    /// credentials and the working-copy info are known.
+    ///
+    /// Runs once successfully; while nothing resolves it is retried
+    /// (cheaply) as data arrives. The picker receives the result via
+    /// `set_me` and re-sorts its rows; `None` keeps the plain newest-first
+    /// list. [`learn_author`] can replace a guess with the author of our
+    /// own commit, which is authoritative.
+    fn resolve_me(&mut self) {
+        if self.me.is_some() {
+            return;
+        }
+        let (Some(creds), Some(info)) = (self.auth_creds.as_ref(), self.svn_info.as_ref()) else {
+            return;
+        };
+        self.me = crate::identity::resolve_author(
+            creds,
+            &info.repo_root,
+            crate::identity::os_user().as_deref(),
+        );
+        self.status.commit.set_me(self.me.clone());
+    }
+
+    /// Adopt the author of the revision this client just committed.
+    ///
+    /// `svn auth` is the primary detector but does not expose every kind
+    /// of account (svn < 1.9 has no subcommand; SSPI/GSSAPI and external
+    /// credential helpers keep the account outside svn's cache). The
+    /// author `svn commit` recorded for our own revision is exact, so it
+    /// is learned as soon as a log page contains that revision — and it
+    /// also corrects a wrong guess from the credential cache.
+    fn learn_author(&mut self, entries: &[LogEntry]) {
+        let Some(rev) = self.learn_author_from else {
+            return;
+        };
+        let Some(author) = entries
+            .iter()
+            .find(|e| e.revision == rev)
+            .map(|e| e.author.trim())
+            .filter(|author| !author.is_empty())
+        else {
+            return;
+        };
+        self.learn_author_from = None;
+        if self.me.as_deref() != Some(author) {
+            self.me = Some(author.to_string());
+            self.status.commit.set_me(self.me.clone());
         }
     }
 
@@ -1970,7 +2073,8 @@ mod tests {
     use crate::components::Context;
     use crate::queue::{ConfirmAction, InternalEvent, NeedsUpdate, Tab};
     use crate::svn::models::{
-        BlameLine, LogEntry, PreparedDiff, RemoteStatus, RemoteStatusEntry, StatusEntry, SvnInfo,
+        BlameLine, Credential, LogEntry, PreparedDiff, RemoteStatus, RemoteStatusEntry,
+        StatusEntry, SvnInfo,
     };
     use crate::svn::parser::parse_diff_content;
     use crate::test_support::{self, TestRepo};
@@ -2070,29 +2174,220 @@ mod tests {
         } else {
             panic!("startup did not issue the version check");
         }
-        // processing info triggers status + log fetches (order not guaranteed)
+        // processing info triggers the status, log and credentials
+        // fetches (concurrent: order not guaranteed)
         app.handle_async(AsyncSvnNotification::Info(Ok(test_info())));
-        let first = recv(&rx);
-        let second = recv(&rx);
-        assert!(matches!(
-            first,
-            AsyncSvnNotification::Status(..) | AsyncSvnNotification::Log(..)
-        ));
-        assert!(matches!(
-            second,
-            AsyncSvnNotification::Status(..) | AsyncSvnNotification::Log(..)
-        ));
-        assert!(matches!(
-            (&first, &second),
-            (
-                AsyncSvnNotification::Status(..),
-                AsyncSvnNotification::Log(..)
-            ) | (
-                AsyncSvnNotification::Log(..),
-                AsyncSvnNotification::Status(..)
-            )
-        ));
+        let mut kinds = Vec::new();
+        for _ in 0..3 {
+            kinds.push(match recv(&rx) {
+                AsyncSvnNotification::Status(..) => "status",
+                AsyncSvnNotification::Log(..) => "log",
+                AsyncSvnNotification::Auth(..) => "auth",
+                other => panic!("unexpected {other:?}"),
+            });
+        }
+        kinds.sort_unstable();
+        assert_eq!(kinds, ["auth", "log", "status"]);
         assert!(app.pending > 0);
+    }
+
+    /// Cached credentials as `svn auth` reports them for a file:// test
+    /// repository: a bare UUID realm, no URL to match.
+    fn creds(username: &str) -> Vec<Credential> {
+        vec![Credential {
+            realm: "1ade6360-ec55-45ac-9177-18cb56e17359".into(),
+            username: username.into(),
+        }]
+    }
+
+    fn log_entry_by(rev: u64, msg: &str, author: &str) -> LogEntry {
+        let mut e = log_entry(rev, msg);
+        e.author = author.into();
+        e
+    }
+
+    #[test]
+    fn auth_after_the_log_sorts_own_commits_first() {
+        let Some(repo) = TestRepo::new() else { return };
+        let (mut app, _rx) = app_with(&repo);
+        app.handle_async(AsyncSvnNotification::Info(Ok(test_info())));
+        app.handle_async(AsyncSvnNotification::Log(
+            0,
+            Ok(vec![
+                log_entry_by(4, "bob: newest", "bob"),
+                log_entry_by(3, "alice: mine", "alice"),
+            ]),
+        ));
+        // no author known yet: plain newest-first list, nothing marked
+        assert!(app.status.commit.history().iter().all(|r| !r.own));
+        // one cached account (the realm is a bare UUID for file:// repos)
+        app.handle_async(AsyncSvnNotification::Auth(Ok(creds("alice"))));
+        assert_eq!(app.me.as_deref(), Some("alice"));
+        // the picker re-sorted in place
+        let rows = app.status.commit.history();
+        assert_eq!(rows[0].message, "alice: mine");
+        assert!(rows[0].own);
+        assert_eq!(rows[1].message, "bob: newest");
+        assert!(!rows[1].own);
+    }
+
+    #[test]
+    fn auth_before_the_log_marks_own_commits_too() {
+        let Some(repo) = TestRepo::new() else { return };
+        let (mut app, _rx) = app_with(&repo);
+        app.handle_async(AsyncSvnNotification::Info(Ok(test_info())));
+        app.handle_async(AsyncSvnNotification::Auth(Ok(creds("alice"))));
+        app.handle_async(AsyncSvnNotification::Log(
+            0,
+            Ok(vec![
+                log_entry_by(4, "bob: newest", "bob"),
+                log_entry_by(3, "alice: mine", "alice"),
+            ]),
+        ));
+        let rows = app.status.commit.history();
+        assert_eq!(rows[0].message, "alice: mine");
+        assert_eq!(rows[1].message, "bob: newest");
+    }
+
+    #[test]
+    fn real_log_feeds_the_picker_with_own_commits_first() {
+        let Some(repo) = TestRepo::new() else { return };
+        // Interleaved authors, distinct enough that the test repo's seed
+        // commit (authored by the OS user) can never collide with them.
+        let authors = ["alice-test", "bob-test"];
+        for (i, who) in (0..6).map(|i| authors[i % 2]).enumerate() {
+            test_support::write_file(&repo.wc.join("Cargo.toml"), &format!("version = {i}\n"));
+            repo.svn(&["commit", "-m", &format!("{who}: c{i}"), "--username", who]);
+        }
+        let (mut app, rx) = app_with(&repo);
+        app.start();
+        // wait for `svn info` (the version gate may come first)
+        loop {
+            let n = recv(&rx);
+            if matches!(n, AsyncSvnNotification::Info(_)) {
+                app.handle_async(n);
+                break;
+            }
+        }
+        // pin the author: the machine's real `svn auth` cache is ambient
+        app.handle_async(AsyncSvnNotification::Auth(Ok(creds("alice-test"))));
+        assert_eq!(app.me.as_deref(), Some("alice-test"));
+        // apply the real `svn log` page the app requested
+        loop {
+            let n = recv(&rx);
+            if matches!(n, AsyncSvnNotification::Log(..)) {
+                app.handle_async(n);
+                break;
+            }
+        }
+        // alice-test's commits first (newest first), then bob-test's,
+        // newest first, then the test repo's seed commit (OS user)
+        let rows = app.status.commit.history();
+        assert_eq!(
+            rows.iter().map(|r| r.message.as_str()).collect::<Vec<_>>(),
+            vec![
+                "alice-test: c4",
+                "alice-test: c2",
+                "alice-test: c0",
+                "bob-test: c5",
+                "bob-test: c3",
+                "bob-test: c1",
+                "initial commit",
+            ]
+        );
+        assert!(rows[..3].iter().all(|r| r.own), "{rows:?}");
+        assert!(rows[3..].iter().all(|r| !r.own), "{rows:?}");
+    }
+
+    #[test]
+    fn credentials_arriving_before_the_info_still_resolve() {
+        let Some(repo) = TestRepo::new() else { return };
+        let (mut app, _rx) = app_with(&repo);
+        app.handle_async(AsyncSvnNotification::Auth(Ok(creds("alice"))));
+        // no repository URL yet: nothing to resolve against
+        assert_eq!(app.me, None);
+        app.handle_async(AsyncSvnNotification::Info(Ok(test_info())));
+        assert_eq!(app.me.as_deref(), Some("alice"));
+    }
+
+    #[test]
+    fn failed_auth_is_silent_and_falls_back_to_the_os_user() {
+        let Some(repo) = TestRepo::new() else { return };
+        let (mut app, _rx) = app_with(&repo);
+        app.handle_async(AsyncSvnNotification::Info(Ok(test_info())));
+        // svn < 1.9 has no `auth` subcommand: no popup, no fatal error —
+        // the OS account name is the last-resort author
+        app.handle_async(AsyncSvnNotification::Auth(Err(
+            "svn: E205000: Unknown subcommand 'auth'".into(),
+        )));
+        assert!(app.popups.is_empty());
+        assert!(app.fatal_error.is_none());
+        assert_eq!(app.me, crate::identity::os_user());
+        // the picker still lists the recent messages
+        app.handle_async(AsyncSvnNotification::Log(
+            0,
+            Ok(vec![log_entry(3, "newest"), log_entry(2, "older")]),
+        ));
+        assert_eq!(app.status.commit.history().len(), 2);
+    }
+
+    #[test]
+    fn committed_revision_parses_svn_output() {
+        assert_eq!(committed_revision("Committed revision 42.\n"), Some(42));
+        assert_eq!(
+            committed_revision(
+                "Sending        Cargo.toml\nTransmitting file data .\nCommitted revision 7.\n"
+            ),
+            Some(7)
+        );
+        assert_eq!(committed_revision(""), None);
+        assert_eq!(committed_revision("svn: E170001: commit failed\n"), None);
+        assert_eq!(committed_revision("Committed revision ???.\n"), None);
+    }
+
+    #[test]
+    fn a_commit_teaches_the_author_and_corrects_a_wrong_guess() {
+        let Some(repo) = TestRepo::new() else { return };
+        let (mut app, _rx) = app_with(&repo);
+        app.handle_async(AsyncSvnNotification::Info(Ok(test_info())));
+        // the credential cache only offers a guess — here a wrong one
+        app.handle_async(AsyncSvnNotification::Auth(Ok(creds("wrong-user"))));
+        assert_eq!(app.me.as_deref(), Some("wrong-user"));
+        app.handle_async(AsyncSvnNotification::Commit(Ok(
+            "Sending        Cargo.toml\nCommitted revision 7.\n".to_string(),
+        )));
+        // a log page without revision 7 leaves the guess alone
+        app.handle_async(AsyncSvnNotification::Log(
+            0,
+            Ok(vec![log_entry_by(6, "older", "bob")]),
+        ));
+        assert_eq!(app.me.as_deref(), Some("wrong-user"));
+        // a blank author for our revision is not knowledge either
+        app.handle_async(AsyncSvnNotification::Log(
+            1,
+            Ok(vec![log_entry_by(7, "mine", "  ")]),
+        ));
+        assert_eq!(app.me.as_deref(), Some("wrong-user"));
+        // revision 7 is ours: its author is authoritative
+        app.handle_async(AsyncSvnNotification::Log(
+            2,
+            Ok(vec![
+                log_entry_by(7, "mine", "gabi"),
+                log_entry_by(6, "older", "bob"),
+            ]),
+        ));
+        assert_eq!(app.me.as_deref(), Some("gabi"));
+        assert!(app.status.commit.history()[0].own);
+    }
+
+    #[test]
+    fn a_failed_commit_teaches_nothing() {
+        let Some(repo) = TestRepo::new() else { return };
+        let (mut app, _rx) = app_with(&repo);
+        app.handle_async(AsyncSvnNotification::Commit(Err(
+            "svn: E170001: Authorization failed".into(),
+        )));
+        assert_eq!(app.learn_author_from, None);
     }
 
     #[test]

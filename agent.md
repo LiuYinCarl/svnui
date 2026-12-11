@@ -47,6 +47,8 @@ src/
 ├── keys.rs           快捷键集中定义（key_match(ev, KeyAction) -> bool）
 ├── strings.rs        用户可见字符串（集中管理）
 ├── ignore_filter.rs  .svnignore 支持（gitignore 语法，匹配用 ignore crate）
+├── identity.rs      判定“当前提交作者”（SVN 无 whoami：svn auth 的 realm→host
+│                     匹配 → 无 URL realm（file://）→ OS 用户名兜底；纯函数、无 IO）
 ├── svn/
 │   ├── mod.rs        Svn 客户端：所有命令在后台线程执行，经 channel 回传 AsyncSvnNotification
 │   ├── parser.rs     svn status/log/blame/diff 纯文本解析器（纯函数、无 IO）
@@ -58,7 +60,8 @@ src/
 │   ├── diff_view.rs  可滚动 Diff 视图（状态页与全屏弹窗共用；h/l 横向滚动看长行；
 │   │                 [/] 在多文件 diff 中按文件节跳转——边界取 parser 判出的 Header 行；
 │   │                 w 只看纯空白改动；f 看整个文件（工作副本或该修订版本））
-│   ├── commit.rs     提交信息输入栏（tui-textarea-2，Tab 回填最近提交信息）
+│   ├── commit.rs     提交信息输入栏（tui-textarea-2，Tab 回填最近提交信息：
+│   │                 自己的提交优先、他人置灰，行首固定 10 列显示作者，回填只插消息）
 │   ├── log.rs        日志标签页（修订列表滚动分页 + 详情 + 关键字筛选 + 多选合并 diff）
 │   ├── log_search.rs 提交搜索弹窗（输入时实时筛选，回车 svn log --search 全历史搜索）
 │   ├── status_filter.rs 状态文件过滤弹窗（输入时实时筛选，回车保留，Esc 还原；Esc 在状态页清除筛选）
@@ -198,8 +201,18 @@ cargo fmt --all --check     # 格式门禁
   消息体严格按 header 的 `line_count` 行数消费——消息内含恰好 72 连字符或形似
   `r99 | ... | ...` 的假 header 行都不会截断条目或产生幻影 revision；author 含
   ` | ` 时 header 从两侧向中间解析（rev 左取、line_count/date 右取）。
+  初始页由 `commit::HISTORY_SCAN_LEN`（100 条）决定——Tab 回填扫描的就是这 100 条；
   分页 `log_more` 遇 E195012（路径在该 revision 不存在，子目录 checkout 的历史起点）
   视为历史耗尽：静默收尾不弹错误框（`history_exhausted` 标记，完整重载时复位）。
+- `svn auth`（1.9+；1.8 无此子命令，失败必须静默降级）：列出本地缓存凭据，不联网；
+  不加 `--show-passwords` 就不会读 keychain。网络仓库的 realm 带 URL 前缀
+  （`<https://host:443> myrepo`、`<svn://host:3690> myrepo`），可按 host 与 repo_root
+  匹配；`file://` 仓库的 realm 是裸 UUID，只能靠“无 URL realm → OS 用户名”兜底。
+  **别的服务器的证书一律不用**（同名账号可能是同事），宁可判不出。
+  SVN **没有**“当前用户”查询，也没有 `svn info --show-item` 可用的用户项
+  （`last-changed-author` 是“最后一次改动者”，刚 checkout 时为空）。
+  兜底之上的校正：提交成功后 `App::learn_author` 把新修订（`Committed revision N`）的
+  作者当成自己（对 SSPI/GSSAPI/外部凭据管理器这类 svn 缓存看不到账号的情况必要）。
 - `svn log --search` **不能带 `-l`**：与 `--search` 同用时 `-l N` 限制的是**扫描的修订数**
   （最新 N 条），而不是返回的匹配数——带上它搜索就退化成"只搜最近 N 条"。
   `--search` 是 glob 语法、大小写不敏感，匹配作者/日期/提交信息/变更路径。

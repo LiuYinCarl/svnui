@@ -110,6 +110,21 @@ impl LogEntry {
     }
 }
 
+/// One cached authentication credential from `svn auth`.
+///
+/// Only what svnui needs is kept: the authentication realm (its leading
+/// `<scheme://host:port>` identifies the server for network repositories)
+/// and the username. Passwords are never read: `svn auth` is not run with
+/// `--show-passwords`, so a keychain-backed cache is not unlocked.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Credential {
+    /// Full realm string, e.g. `<svn://host:3690> myrealm`. `file://`
+    /// repositories use a bare realm name (the repository UUID)
+    pub realm: String,
+    /// Cached account name for that realm
+    pub username: String,
+}
+
 /// A single line of `svn blame` output.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BlameLine {

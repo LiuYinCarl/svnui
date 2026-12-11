@@ -85,6 +85,10 @@ pub struct Theme {
     pub log_action_modified: Style,
     pub log_action_other: Style,
 
+    // commit-message history picker (own commits vs everyone else's)
+    pub history_own: Style,
+    pub history_other: Style,
+
     // blame
     pub blame_author: Style,
     pub blame_rev_alt: [Style; 12],
@@ -153,6 +157,14 @@ impl Default for Theme {
             log_action_deleted: Style::default().fg(palette::DANGER),
             log_action_modified: Style::default().fg(palette::WARN),
             log_action_other: Style::default().fg(palette::MUTED),
+
+            // commit-message history picker：自己的提交是主体内容（正文色 +
+            // 粗体），他人的提交是次要信息（灰）——只复用既有语义色，
+            // 不新增颜色
+            history_own: Style::default()
+                .fg(palette::TEXT)
+                .add_modifier(Modifier::BOLD),
+            history_other: Style::default().fg(palette::MUTED),
 
             // blame
             blame_author: Style::default().fg(palette::ACCENT),
