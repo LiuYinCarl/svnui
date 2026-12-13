@@ -61,7 +61,8 @@ src/
 │   │                 [/] 在多文件 diff 中按文件节跳转——边界取 parser 判出的 Header 行；
 │   │                 w 只看纯空白改动；f 看整个文件（工作副本或该修订版本））
 │   ├── commit.rs     提交信息输入栏（tui-textarea-2，Tab 回填最近提交信息：
-│   │                 自己的提交优先、他人置灰，行首固定 10 列显示作者，回填只插消息）
+│   │                 自己的提交优先、他人置灰，行首固定 10 列显示作者，回填只插消息；
+│   │                 设计见 docs/design-commit-history-picker.md）
 │   ├── log.rs        日志标签页（修订列表滚动分页 + 详情 + 关键字筛选 + 多选合并 diff）
 │   ├── log_search.rs 提交搜索弹窗（输入时实时筛选，回车 svn log --search 全历史搜索）
 │   ├── status_filter.rs 状态文件过滤弹窗（输入时实时筛选，回车保留，Esc 还原；Esc 在状态页清除筛选）
