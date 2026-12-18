@@ -712,20 +712,40 @@ pub fn diff_line(
         theme.search_hit,
         theme.search_hit_current,
     );
-    let content = match &dl.ws_only {
-        Some(mark) => {
+    let blank_change = matches!(dl.kind, DiffLineKind::Added | DiffLineKind::Removed)
+        && dl.content.trim().is_empty();
+    let blank_change_bg = match dl.kind {
+        DiffLineKind::Added => Some(theme.ws_added_bg),
+        DiffLineKind::Removed => Some(theme.ws_removed_bg),
+        _ => None,
+    };
+    let content = match (&dl.ws_only, blank_change_bg, blank_change) {
+        // An added or removed blank line has no content glyph to colour.
+        // Without a visible cell it reads like an ordinary context line
+        // (the same problem gitui fixed with a line-break marker). Reserve
+        // one blank cell in the change colour instead of inventing a glyph.
+        (_, Some(bg), true) if dl.content.is_empty() => {
+            vec![Span::styled(" ", kind_style.bg(bg))]
+        }
+        (Some(mark), _, _) => {
             // blanks have no glyph, so a whitespace-only change is a block
             // of background: red for the removed side, green for the added
             // one, with tab cells in their own colour on top
-            let changed = if dl.kind == DiffLineKind::Removed {
-                theme.ws_removed_bg
-            } else {
-                theme.ws_added_bg
-            };
+            let changed = blank_change_bg.unwrap_or_else(|| {
+                if dl.kind == DiffLineKind::Removed {
+                    theme.ws_removed_bg
+                } else {
+                    theme.ws_added_bg
+                }
+            });
             let tinted = tint_spans(content, &mark.blanks, changed);
             tint_spans(tinted, &mark.tabs, theme.ws_tab_bg)
         }
-        None => content,
+        // A standalone whitespace-only added/removed line has no pair for
+        // ws_only_ranges(), but its spaces are still invisible without the
+        // same background treatment.
+        (None, Some(bg), true) => tint_spans(content, &[(0, dl.content.len())], bg),
+        _ => content,
     };
     if !need_numbers {
         return Line::from(content);
@@ -1151,6 +1171,80 @@ Index: Cargo.toml
         // the removed side's blank is red, the added side has nothing tinted
         assert_eq!(buf[(12, 3)].bg, theme.ws_removed_bg);
         assert_ne!(buf[(12, 4)].bg, theme.ws_removed_bg);
+    }
+
+    #[test]
+    fn added_and_removed_blank_lines_remain_visible() {
+        // Real `svn diff -c` output for replacing one of two blank lines
+        // with text: the removed line is just "-".
+        let mut v = DiffView::new("t");
+        v.set_content(
+            "example.txt".into(),
+            concat!(
+                "Index: trunk/example.txt\n",
+                "===================================================================\n",
+                "--- trunk/example.txt\t(revision 2)\n",
+                "+++ trunk/example.txt\t(revision 3)\n",
+                "@@ -1,6 +1,6 @@\n",
+                " ###\n",
+                " \n",
+                " aaa\n",
+                "+bbb\n",
+                " \n",
+                "-\n",
+                " ###\n",
+            ),
+        );
+        let removed_at = v
+            .parsed
+            .lines
+            .iter()
+            .position(|l| l.kind == DiffLineKind::Removed)
+            .unwrap();
+        assert_eq!(v.parsed.lines[removed_at].content, "");
+        assert_eq!(v.parsed.lines[removed_at].old, Some(5));
+
+        let theme = Theme::default();
+        let t = ts::render(40, 14, |f| {
+            draw_diff_block(f, Rect::new(0, 0, 40, 14), &v, &theme);
+        });
+        let buf = t.backend().buffer();
+        // The border offsets every parsed row by one; content starts
+        // after the 9-column line-number gutter.
+        let removed_y = 1 + removed_at as u16;
+        assert_eq!(buf[(10, removed_y)].symbol(), " ");
+        assert_eq!(buf[(10, removed_y)].bg, theme.ws_removed_bg);
+        assert_ne!(
+            buf[(10, removed_y - 1)].bg,
+            theme.ws_removed_bg,
+            "the preceding context blank must stay uncoloured"
+        );
+
+        // A newly inserted empty line gets the added colour.
+        let mut added = DiffView::new("t");
+        added.set_content("f".into(), "Index: f\n@@ -1,2 +1,3 @@\n a\n+\n b\n");
+        let t = ts::render(40, 8, |f| {
+            draw_diff_block(f, Rect::new(0, 0, 40, 8), &added, &theme);
+        });
+        let buf = t.backend().buffer();
+        assert_eq!(buf[(10, 4)].symbol(), " ");
+        assert_eq!(buf[(10, 4)].bg, theme.ws_added_bg);
+    }
+
+    #[test]
+    fn standalone_whitespace_line_is_visible() {
+        // A blank line containing only spaces must not disappear either,
+        // even when it is a pure deletion with no paired added line.
+        let mut v = DiffView::new("t");
+        v.set_content("t".into(), "Index: f\n@@ -1,2 +1 @@\n a\n-   \n");
+        let theme = Theme::default();
+        let t = ts::render(40, 8, |f| {
+            draw_diff_block(f, Rect::new(0, 0, 40, 8), &v, &theme);
+        });
+        let buf = t.backend().buffer();
+        for x in 10..13 {
+            assert_eq!(buf[(x, 4)].bg, theme.ws_removed_bg, "blank cell {x}");
+        }
     }
 
     #[test]
