@@ -1576,7 +1576,7 @@ dependencies = [
 
 [[package]]
 name = "svnui"
-version = "0.4.61"
+version = "0.4.62"
 dependencies = [
  "criterion",
  "crossbeam-channel",
