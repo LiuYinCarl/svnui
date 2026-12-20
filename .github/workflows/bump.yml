@@ -7,7 +7,7 @@ name: Bump & Release
 #
 # Do not put `[skip ci]` on a manual commit that contains code changes: GitHub
 # skips every workflow for that push (including this one), so no bump/tag
-# would happen. reconcile.yml periodically catches that case.
+# would happen. reconcile.yml can only check pushes that actually run workflows.
 on:
   push:
     branches: [master, main]

@@ -1,27 +1,22 @@
 name: Release Reconcile
 
-# Safety net for a missed release.
+# Runs on every push to master/main (and on demand), reads the version
+# from Cargo.toml, and makes sure it has both a `vX.Y.Z` tag and a GitHub
+# Release. It is idempotent: when the release already exists it does nothing.
 #
-# GitHub skips *every* workflow for a push whose head commit carries a
-# `[skip ci]` directive. If someone commits a manual version bump with
-# `[skip ci]` and pushes it together with code changes, bump.yml never runs:
-# no tag is pushed and the new version never gets released.
-#
-# This workflow runs on a schedule (and on demand), reads the version from
-# Cargo.toml on the default branch, and makes sure that version has both a
-# `vX.Y.Z` tag and a GitHub Release. It is idempotent: when the release
-# already exists it does nothing.
+# Do not put `[skip ci]` on a commit that contains code changes or a manual
+# version bump: GitHub skips every workflow for such a push (including this
+# one and bump.yml), so nothing gets tagged or released.
 on:
-  schedule:
-    # Hourly check; GitHub may delay scheduled runs under load.
-    - cron: '17 * * * *'
+  push:
+    branches: [master, main]
   workflow_dispatch:
 
 permissions:
   contents: write
 
-# Serialize with bump.yml (same group) so a scheduled run cannot race a
-# push-triggered bump and try to create the same tag twice.
+# Serialize with bump.yml (same group) so a push-triggered run cannot race
+# a bump and try to create the same tag twice.
 concurrency:
   group: bump-refs/heads/${{ github.event.repository.default_branch }}
   cancel-in-progress: false
