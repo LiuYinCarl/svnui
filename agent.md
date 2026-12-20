@@ -86,6 +86,7 @@ deny.toml             依赖策略（cargo-deny：RUSTSEC 漏洞、许可证白�
 .github/workflows/     ci.yml（fmt/clippy/deny/test/coverage/build/stress——压测 job 浅克隆轮换的
                        开源仓库经 git2svn 转换后无头驱动）+ bump.yml（push 自动 bump
                        补丁版本并发版）+ release.yml（Tag 触发发布，也供 bump.yml 调用）
+                       + reconcile.yml（定时兜底补打缺失 tag / 补发 Release）
 ```
 
 ## 架构要点（与 gitui 的对应关系）
@@ -369,3 +370,8 @@ crates.io USTC 镜像与重建步骤见 `docs/dev-environment.md`。
   `cargo check` 重写 lock；手动改版本号发 tag 前必须同步提交 Cargo.lock）。
   README 的 Release 徽章指向 bump.yml（可复用工作流的运行记录归属调用方，
   release.yml 徽章不反映实际发布状态）。
+- **reconcile.yml**：每小时 + `workflow_dispatch`；读默认分支 `Cargo.toml` 版本，
+  缺 `vX.Y.Z` 标签就补打，缺 Release 就调用 release.yml 补发，已发布则 no-op。
+  与 bump.yml 共用 concurrency 组避免抢同一个标签。不要手动提交带 `[skip ci]` 的版本
+  bump 并和代码一起 push：GitHub 会跳过那次 push 的全部 workflow（bump.yml 也不跑）；
+  真漏了由 reconcile.yml 兜底。

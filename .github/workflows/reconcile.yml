@@ -1,0 +1,102 @@
+name: Release Reconcile
+
+# Safety net for a missed release.
+#
+# GitHub skips *every* workflow for a push whose head commit carries a
+# `[skip ci]` directive. If someone commits a manual version bump with
+# `[skip ci]` and pushes it together with code changes, bump.yml never runs:
+# no tag is pushed and the new version never gets released.
+#
+# This workflow runs on a schedule (and on demand), reads the version from
+# Cargo.toml on the default branch, and makes sure that version has both a
+# `vX.Y.Z` tag and a GitHub Release. It is idempotent: when the release
+# already exists it does nothing.
+on:
+  schedule:
+    # Hourly check; GitHub may delay scheduled runs under load.
+    - cron: '17 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+# Serialize with bump.yml (same group) so a scheduled run cannot race a
+# push-triggered bump and try to create the same tag twice.
+concurrency:
+  group: bump-refs/heads/${{ github.event.repository.default_branch }}
+  cancel-in-progress: false
+
+jobs:
+  check:
+    name: Check version, tag and release
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.inspect.outputs.version }}
+      tag_exists: ${{ steps.inspect.outputs.tag_exists }}
+      release_exists: ${{ steps.inspect.outputs.release_exists }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 1
+      - name: Inspect Cargo.toml version
+        id: inspect
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
+          if [ -z "$VERSION" ]; then
+            echo "::error::could not read version from Cargo.toml"
+            exit 1
+          fi
+          TAG="v$VERSION"
+          if git ls-remote --exit-code --tags origin "refs/tags/$TAG" >/dev/null 2>&1; then
+            TAG_EXISTS=true
+          else
+            TAG_EXISTS=false
+          fi
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            RELEASE_EXISTS=true
+          else
+            RELEASE_EXISTS=false
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "tag_exists=$TAG_EXISTS" >> "$GITHUB_OUTPUT"
+          echo "release_exists=$RELEASE_EXISTS" >> "$GITHUB_OUTPUT"
+          echo "Cargo.toml=$VERSION tag=$TAG tag_exists=$TAG_EXISTS release_exists=$RELEASE_EXISTS"
+
+  tag:
+    name: Create missing tag
+    needs: check
+    if: needs.check.outputs.tag_exists == 'false'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 1
+      - name: Tag default branch head
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          set -euo pipefail
+          CURRENT="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
+          if [ "$CURRENT" != "$VERSION" ]; then
+            echo "::error::Cargo.toml changed from $VERSION to $CURRENT while reconciling; re-run"
+            exit 1
+          fi
+          git tag "v$VERSION" HEAD
+          git push origin "refs/tags/v$VERSION"
+
+  release:
+    name: Build & publish release
+    needs: [check, tag]
+    # Also run when the tag already existed (the tag job is skipped), but
+    # never when the release is already published.
+    if: always() && needs.check.outputs.release_exists == 'false' && (needs.tag.result == 'success' || needs.tag.result == 'skipped')
+    permissions:
+      contents: write
+    uses: ./.github/workflows/release.yml
+    with:
+      tag: v${{ needs.check.outputs.version }}

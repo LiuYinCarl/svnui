@@ -4,6 +4,10 @@ name: Bump & Release
 # the release pipeline. The bump commit carries [skip ci] so GitHub does not
 # run any workflows for it, and the job-level `if` below is a second guard
 # against the workflow retriggering itself.
+#
+# Do not put `[skip ci]` on a manual commit that contains code changes: GitHub
+# skips every workflow for that push (including this one), so no bump/tag
+# would happen. reconcile.yml periodically catches that case.
 on:
   push:
     branches: [master, main]

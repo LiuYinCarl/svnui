@@ -135,15 +135,17 @@ svnui /path/to/working-copy/subdir
 [![CI](https://github.com/LiuYinCarl/svnui/actions/workflows/ci.yml/badge.svg)](https://github.com/LiuYinCarl/svnui/actions/workflows/ci.yml)
 [![Release](https://github.com/LiuYinCarl/svnui/actions/workflows/bump.yml/badge.svg)](https://github.com/LiuYinCarl/svnui/actions/workflows/bump.yml)
 
-`.github/workflows/` 包含三条流水线：
+`.github/workflows/` 包含四条流水线：
 
 - **ci.yml** — push / PR 时运行：fmt、clippy（零警告门禁）、**cargo-deny 依赖审计**（RUSTSEC 漏洞、许可证白名单、依赖来源与重复版本，策略在 `deny.toml`）、Linux/macOS 全量测试、覆盖率门禁（≥ 80%）、三平台 release 构建、压测（matrix 并行跑 13 个不同语言的流行开源仓库——redis / tmux(C)、clap(Rust)、slugify(JS)、ts-node(TS)、requests(Python)、gin(Go)、nlohmann/json(C++)、gson(Java)、jekyll(Ruby)、composer(PHP)、elixir(Elixir)、ohmyzsh(Shell)——各浅克隆 500 个提交后用 git2svn 转成 SVN，无头驱动 App 跑 60 轮随机操作，单 job 限时 15 分钟；日志记录源仓库 commit 以便复现）。
 - **bump.yml** — 每次 push 到 master/main 自动运行：将 `Cargo.toml` 的补丁版本号 +1，提交（消息带 `[skip ci]`，避免触发自身流水线）、打 `vX.Y.Z` 标签并推送，随后调用 release.yml 完成发布。同一分支的多次 push 会串行排队执行，排队中的任务开始时先同步分支最新提交，避免算出过期版本号。
 - **release.yml** — 推送 `v*` 标签时运行（也供 bump.yml 调用）：校验标签与 `Cargo.toml` 版本一致，在 Linux (x86_64)、macOS (arm64)、Windows (x86_64) 上构建 release 二进制并创建 GitHub Release。
+- **reconcile.yml** — 定时（每小时）及手动触发：读取默认分支 `Cargo.toml` 的版本号，若缺少 `vX.Y.Z` 标签则补打标签，若缺少对应 GitHub Release 则补发；已发布时什么都不做。这是针对「push 的 head 提交带 `[skip ci]` 导致整次 push 的所有工作流（包括 bump.yml）被 GitHub 跳过」的兜底。
 
 ### 发布新版本
 
 日常向 master/main push 即可：bump.yml 会自动 bump 补丁版本并发布，无需手动操作。
+**不要**手动提交带 `[skip ci]` 的版本号变更并和代码改动一起推送——GitHub 会跳过该次 push 的所有工作流（包括 bump.yml），导致不 bump、不打标签、不发布；即使漏了，reconcile.yml 每小时也会检查并补发。
 
 想发 minor / major 版本：push 前自己把 `Cargo.toml` 的 `version` 改成目标版本即可（bump 只会在其基础上再 +1 补丁位）。也可以手动打标签（标签 `vX.Y.Z` 必须与 `Cargo.toml` 版本一致）：
 
