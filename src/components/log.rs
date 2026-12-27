@@ -144,6 +144,11 @@ impl LogComponent {
         self.entries.get(*idx)
     }
 
+    /// Number of revisions visible after the local keyword filter.
+    pub fn visible_len(&self) -> usize {
+        self.visible_indices().len()
+    }
+
     pub fn selection_revision(&self) -> Option<u64> {
         self.selection_entry().map(|e| e.revision)
     }

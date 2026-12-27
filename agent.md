@@ -78,7 +78,7 @@ src/
 │   │                 Ctrl+s 保存并触发状态刷新；dirty 时 F5 拒绝重载；Esc 返回状态页）
 │   ├── text_search.rs 可复用的增量搜索状态（diff/blame 弹窗共用）
 │   ├── text_view.rs  可滚动文本视图基座（滚动/横滚/搜索/footer 布局;diff/blame 共用）
-│   ├── which_key.rs  非模态快捷键提示面板（Ctrl+h 开关，按上下文显示静态提示表，底部状态栏上方）
+│   ├── which_key.rs  非模态快捷键提示面板（Ctrl+h 开关，按上下文与 HintState 过滤可用提示，Global 紧凑流式行，底部状态栏上方）
 │   └── help.rs       帮助弹窗
 ├── popups/           确认 / 消息 / 输出查看 / 全屏 Diff / 变更路径选择弹窗（enum Popup 分发，无 downcast）
 ├── ui/               渲染辅助（滚动、行绘制、弹窗矩形）+ 主题
@@ -158,7 +158,7 @@ cargo fmt --all --check     # 格式门禁
   行映射（`filter_rows`），完整 diff 暂存在 `DiffView::full`；切换时按"当前顶行对应的
   原始行"恢复滚动位置（横向偏移与搜索也保留/重算），大 diff 不会跳回第一行。
 - 组件不应直接持有 `Svn`；通过 `Context.queue` push `InternalEvent`，由 App 执行命令。
-- 新增快捷键：在 `keys.rs` 加 `KeyAction` 变体 + `key_match` 分支，并更新 `all_binding_groups()`（帮助页，按上下文分组）。
+- 新增快捷键：在 `keys.rs` 加 `KeyAction` 变体 + `key_match` 分支，在 `action_label()` 补显示标签，并更新 `all_binding_groups()`（帮助页，按上下文分组）与 `context_hint_groups()` 对应的短描述表/`HintWhen` 条件（which-key 面板）；新增 `HintWhen` 时同步 `HintState::allows()`、`HintState` 字段与 `App::which_key_state()`。
 - 新增用户可见文本：加到 `strings.rs`。
 - 弹窗加进 `popups/mod.rs` 的 `enum Popup`，不要在 App 里用 downcast。
 - 依赖策略：简单逻辑手写，不引入新 crate；只有复杂且易错的逻辑才引入流行的纯 Rust

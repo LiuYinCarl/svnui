@@ -142,6 +142,17 @@ impl DiffView {
         self.tv.reset();
     }
 
+    /// Whether the view has diff content to show. False while loading or
+    /// showing an empty hint; a whitespace-only filter that hides every row
+    /// still counts as content because the parked full diff can be toggled
+    /// back with `w`.
+    pub fn has_content(&self) -> bool {
+        !self.pending
+            && self.empty_reason.is_none()
+            && (!self.parsed.lines.is_empty()
+                || self.full.as_ref().is_some_and(|f| !f.lines.is_empty()))
+    }
+
     /// Show a placeholder message instead of a diff (e.g. "select a file").
     pub fn set_hint(&mut self, title: String, reason: String) {
         self.title = title;
@@ -1835,6 +1846,24 @@ Index: Cargo.toml
         assert_eq!(buf[(4, 1)].symbol(), "中");
         let s = ts::dump(&t);
         assert!(!s.contains('修'), "{s}");
+    }
+
+    #[test]
+    fn has_content_tracks_pending_hint_and_ws_filter() {
+        let mut v = DiffView::new("Diff");
+        // new() starts in the loading state
+        assert!(!v.has_content());
+        v.set_hint("Diff".into(), "nothing".into());
+        assert!(!v.has_content());
+        v.set_content("Cargo.toml".into(), DIFF);
+        assert!(v.has_content());
+        // set_loading keeps the old parsed rows cached but is not content
+        v.set_loading("Cargo.toml".into());
+        assert!(!v.has_content());
+        v.set_content("Cargo.toml".into(), DIFF);
+        v.toggle_ws_filter();
+        // even a filter yielding no rows keeps the parked full diff
+        assert!(v.has_content());
     }
 
     #[test]

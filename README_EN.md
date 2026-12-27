@@ -61,7 +61,7 @@ Covers the most common daily SVN operations:
 | **Filtering** | `/` filters files by path (status tab, popup input, live filtering; Esc clears an active filter) / searches commits (log tab). A `.svnignore` file at the working-copy root (.gitignore syntax) additionally hides matching files/dirs from the status tree; while active the status title shows a `[N hidden by .svnignore]` hint. `4` opens a built-in editor with live syntax checking (`Ctrl+s` saves and applies immediately) |
 | **Repository browser (read-only)** | `5` opens a lazy tree of `^/` (trunk/branches/tags); `Enter`/`l` expands a directory or previews a file (`svn cat`), `t` shows its `svn log`. Only list/cat/log — no copy/delete/mkdir/switch writes |
 | **Repo info** | `i` opens a repository overview popup: the running svnui and svn client versions, working-copy info (path/URL/branch/revision/last change), remote HEAD comparison (how many revisions behind, last commit), and a change summary (per-status counts + commit-set size), all color-coded |
-| **Help** | `?` shows all key bindings; `Ctrl+h` toggles the which-key panel listing shortcuts available in the current context (tab / focused pane / popup). Any other key hides the panel and is processed normally |
+| **Help** | `?` shows all key bindings; `Ctrl+h` toggles the which-key panel listing shortcuts available for the current context (tab / focused pane / popup) and state (clearly unavailable actions are hidden automatically). Any other key hides the panel and is processed normally |
 | **Async execution** | Every svn command runs on a background thread; the UI never blocks and the status bar shows the operation name/elapsed time |
 
 
@@ -130,7 +130,7 @@ Prebuilt binaries for Linux (x86_64), macOS (arm64) and Windows (x86_64) are att
 | `Enter` / `p` | Patches tab: preview patch (diff view) |
 | `a` | Patches tab: apply patch (`svn patch`, confirmed) |
 | `d` | Patches tab: delete patch file (confirmed) |
-| `Ctrl+h` | Toggle the which-key shortcut panel (bottom overlay, lists the operations available in the current context; any other key hides it and executes normally). Note: the terminal should send `0x7F` for Backspace (`0x08` for Ctrl+h); in the `.svnignore` editor `Ctrl+h` also toggles the panel, so use Backspace to delete |
+| `Ctrl+h` | Toggle the which-key shortcut panel (bottom overlay; lists the operations available for the current context and state, with clearly unavailable actions hidden; any other key hides it and executes normally). Note: the terminal should send `0x7F` for Backspace (`0x08` for Ctrl+h); in the `.svnignore` editor `Ctrl+h` also toggles the panel, so use Backspace to delete |
 | `?` | Help |
 | `Esc` | Close popup / cancel / clear the status-tab file filter (while searching: first cancels input or clears highlights, a second press closes the popup) |
 

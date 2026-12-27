@@ -226,6 +226,93 @@ fn is_key(ev: &KeyEvent, code: KeyCode) -> bool {
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
 }
 
+/// When a hint applies. The which-key panel hides hints whose condition is
+/// not met by the current [`HintState`]; the predicates are deliberately
+/// conservative (only clearly impossible operations are hidden).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HintWhen {
+    Always,
+    /// A tree/log/patch item is selected
+    Selection,
+    /// The selected tree item is a file
+    FileSelected,
+    /// The selected tree item is a directory
+    DirSelected,
+    /// The selected tree item is conflicted
+    ConflictSelected,
+    /// The selection has something `a` can add or un-add
+    AddableSelected,
+    /// There is a versioned target `r` can revert
+    Revertable,
+    /// At least one entry can be staged (`A`)
+    Stageable,
+    /// The commit set is non-empty (`U`)
+    Staged,
+    /// A status filter is active (`Esc` clears it)
+    FilterActive,
+    /// The active list/tree has entries (navigation keys)
+    Items,
+    /// Recent commit messages are available (`Tab` in the commit input)
+    CommitHistory,
+    /// A cancellable update/switch/cleanup is running (`Ctrl+x`)
+    Cancellable,
+    /// The status-pane diff has content
+    DiffContent,
+    /// The `.svnignore` editor has no unsaved edits (`Ctrl+C` can quit)
+    IgnoreClean,
+    /// Selected tree item is under version control (not `?`)
+    VersionedSelection,
+    /// Selected tree item is a versioned file
+    VersionedFile,
+}
+
+/// Read-only snapshot of UI state used to filter which-key hints.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HintState {
+    pub has_selection: bool,
+    pub selection_is_file: bool,
+    pub selection_is_dir: bool,
+    pub selection_conflicted: bool,
+    pub selection_addable: bool,
+    pub selection_versioned: bool,
+    pub has_revert_target: bool,
+    pub has_stageable: bool,
+    pub has_staged: bool,
+    pub has_filter: bool,
+    pub has_items: bool,
+    pub has_commit_history: bool,
+    pub cancellable_operation: bool,
+    pub has_diff: bool,
+    pub ignore_clean: bool,
+}
+
+impl HintState {
+    /// Whether a hint guarded by `when` is available in this state.
+    pub fn allows(&self, when: HintWhen) -> bool {
+        match when {
+            HintWhen::Always => true,
+            HintWhen::Selection => self.has_selection,
+            HintWhen::FileSelected => self.selection_is_file,
+            HintWhen::DirSelected => self.selection_is_dir,
+            HintWhen::ConflictSelected => self.selection_conflicted,
+            HintWhen::AddableSelected => self.selection_addable,
+            HintWhen::Revertable => self.has_revert_target,
+            HintWhen::Stageable => self.has_stageable,
+            HintWhen::Staged => self.has_staged,
+            HintWhen::FilterActive => self.has_filter,
+            HintWhen::Items => self.has_items,
+            HintWhen::CommitHistory => self.has_commit_history,
+            HintWhen::Cancellable => self.cancellable_operation,
+            HintWhen::DiffContent => self.has_diff,
+            HintWhen::IgnoreClean => self.ignore_clean,
+            HintWhen::VersionedSelection => self.has_selection && self.selection_versioned,
+            HintWhen::VersionedFile => {
+                self.has_selection && self.selection_is_file && self.selection_versioned
+            }
+        }
+    }
+}
+
 /// A concise shortcut label shown in the which-key panel.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KeyHint {
@@ -233,6 +320,8 @@ pub struct KeyHint {
     pub keys: &'static str,
     /// Short description shown next to the keys
     pub short: &'static str,
+    /// Availability condition (filtered against [`HintState`])
+    pub when: HintWhen,
 }
 
 impl KeyHint {
@@ -240,11 +329,24 @@ impl KeyHint {
         Self {
             keys: action_label(action),
             short,
+            when: HintWhen::Always,
         }
     }
 
-    const fn raw(keys: &'static str, short: &'static str) -> Self {
-        Self { keys, short }
+    pub(crate) const fn raw(keys: &'static str, short: &'static str) -> Self {
+        Self {
+            keys,
+            short,
+            when: HintWhen::Always,
+        }
+    }
+
+    const fn when(self, when: HintWhen) -> Self {
+        Self {
+            keys: self.keys,
+            short: self.short,
+            when,
+        }
     }
 }
 
@@ -344,6 +446,32 @@ pub enum HintContext {
     PopupChangedPaths,
 }
 
+/// Every hint context, for exhaustive tests and maintenance checks.
+pub const ALL_HINT_CONTEXTS: [HintContext; 22] = [
+    HintContext::StatusTree,
+    HintContext::StatusDiff,
+    HintContext::StatusCommit,
+    HintContext::CommitHistory,
+    HintContext::LogList,
+    HintContext::LogDetail,
+    HintContext::Patches,
+    HintContext::IgnoreEditor,
+    HintContext::RepoTree,
+    HintContext::RepoPreview,
+    HintContext::PopupDiff,
+    HintContext::PopupBlame,
+    HintContext::PopupFileLog,
+    HintContext::PopupFileFinder,
+    HintContext::PopupConfirm,
+    HintContext::PopupMessage,
+    HintContext::PopupOutput,
+    HintContext::PopupSwitch,
+    HintContext::PopupLogSearch,
+    HintContext::PopupStatusFilter,
+    HintContext::PopupHelp,
+    HintContext::PopupChangedPaths,
+];
+
 /// One titled group of hints shown by the which-key panel.
 pub struct HintGroup {
     pub title: &'static str,
@@ -382,7 +510,7 @@ const GLOBAL_HINTS: &[KeyHint] = &[
     KeyHint::of(KeyAction::OpenFileFinder, "Find file"),
     KeyHint::of(KeyAction::SavePatch, "Save patch"),
     KeyHint::of(KeyAction::CleanupWc, "Clean up working copy"),
-    KeyHint::of(KeyAction::CancelOperation, "Cancel operation"),
+    KeyHint::of(KeyAction::CancelOperation, "Cancel operation").when(HintWhen::Cancellable),
     KeyHint::of(KeyAction::RepoInfo, "Repository info"),
     KeyHint::of(KeyAction::Refresh, "Refresh"),
     KeyHint::of(KeyAction::Help, "Full help"),
@@ -390,22 +518,23 @@ const GLOBAL_HINTS: &[KeyHint] = &[
 ];
 
 const STATUS_TREE_HINTS: &[KeyHint] = &[
-    KeyHint::raw("j / k", "Move selection"),
-    KeyHint::raw("g / G", "First / last"),
-    KeyHint::raw("PgUp / PgDn", "Page up / down"),
-    KeyHint::raw("h / l", "Collapse / expand dir"),
-    KeyHint::of(KeyAction::ToggleStage, "Stage / unstage"),
-    KeyHint::of(KeyAction::StageAll, "Stage all"),
-    KeyHint::of(KeyAction::UnstageAll, "Unstage all"),
-    KeyHint::of(KeyAction::AddFiles, "Add / undo add"),
-    KeyHint::of(KeyAction::RevertFiles, "Revert"),
-    KeyHint::of(KeyAction::ShowConflictDetails, "Conflict details"),
-    KeyHint::of(KeyAction::OpenRevisionDiff, "Diff / expand"),
-    KeyHint::of(KeyAction::Blame, "Blame"),
-    KeyHint::of(KeyAction::FileHistory, "File history"),
+    KeyHint::raw("j / k", "Move selection").when(HintWhen::Items),
+    KeyHint::raw("g / G", "First / last").when(HintWhen::Items),
+    KeyHint::raw("PgUp / PgDn", "Page up / down").when(HintWhen::Items),
+    KeyHint::raw("h / l", "Collapse / expand dir").when(HintWhen::DirSelected),
+    KeyHint::of(KeyAction::ToggleStage, "Stage / unstage").when(HintWhen::Selection),
+    KeyHint::of(KeyAction::StageAll, "Stage all").when(HintWhen::Stageable),
+    KeyHint::of(KeyAction::UnstageAll, "Unstage all").when(HintWhen::Staged),
+    KeyHint::of(KeyAction::AddFiles, "Add / undo add").when(HintWhen::AddableSelected),
+    KeyHint::of(KeyAction::RevertFiles, "Revert").when(HintWhen::Revertable),
+    KeyHint::of(KeyAction::ShowConflictDetails, "Conflict details")
+        .when(HintWhen::ConflictSelected),
+    KeyHint::of(KeyAction::OpenRevisionDiff, "Diff / expand").when(HintWhen::Selection),
+    KeyHint::of(KeyAction::Blame, "Blame").when(HintWhen::VersionedFile),
+    KeyHint::of(KeyAction::FileHistory, "File history").when(HintWhen::VersionedSelection),
     KeyHint::of(KeyAction::Filter, "Filter files"),
     KeyHint::of(KeyAction::ToggleFlatView, "Flat view"),
-    KeyHint::of(KeyAction::Escape, "Clear filter"),
+    KeyHint::of(KeyAction::Escape, "Clear filter").when(HintWhen::FilterActive),
     KeyHint::of(KeyAction::Commit, "Commit"),
     KeyHint::of(KeyAction::UpdateWc, "Update"),
     KeyHint::of(KeyAction::SwitchBranch, "Switch branch"),
@@ -413,24 +542,25 @@ const STATUS_TREE_HINTS: &[KeyHint] = &[
 ];
 
 const STATUS_DIFF_HINTS: &[KeyHint] = &[
-    KeyHint::raw("j / k", "Scroll diff"),
-    KeyHint::raw("PgUp / PgDn", "Page diff"),
-    KeyHint::raw("h / l", "Scroll horizontally"),
-    KeyHint::raw("g / G", "Top / bottom"),
-    KeyHint::raw("[ / ]", "Previous / next file"),
-    KeyHint::of(KeyAction::ToggleWhitespace, "Whitespace only"),
-    KeyHint::of(KeyAction::ShowFile, "Whole file"),
-    KeyHint::of(KeyAction::OpenRevisionDiff, "Diff popup"),
-    KeyHint::of(KeyAction::ToggleStage, "Stage / unstage"),
-    KeyHint::of(KeyAction::StageAll, "Stage all"),
-    KeyHint::of(KeyAction::UnstageAll, "Unstage all"),
-    KeyHint::of(KeyAction::AddFiles, "Add / undo add"),
-    KeyHint::of(KeyAction::RevertFiles, "Revert"),
-    KeyHint::of(KeyAction::ShowConflictDetails, "Conflict details"),
-    KeyHint::of(KeyAction::Blame, "Blame"),
-    KeyHint::of(KeyAction::FileHistory, "File history"),
+    KeyHint::raw("j / k", "Scroll diff").when(HintWhen::DiffContent),
+    KeyHint::raw("PgUp / PgDn", "Page diff").when(HintWhen::DiffContent),
+    KeyHint::raw("h / l", "Scroll horizontally").when(HintWhen::DiffContent),
+    KeyHint::raw("g / G", "Top / bottom").when(HintWhen::DiffContent),
+    KeyHint::of(KeyAction::ToggleWhitespace, "Whitespace only").when(HintWhen::DiffContent),
+    KeyHint::of(KeyAction::ShowFile, "Whole file").when(HintWhen::FileSelected),
+    KeyHint::of(KeyAction::OpenRevisionDiff, "Diff popup").when(HintWhen::FileSelected),
+    KeyHint::of(KeyAction::ToggleStage, "Stage / unstage").when(HintWhen::Selection),
+    KeyHint::of(KeyAction::StageAll, "Stage all").when(HintWhen::Stageable),
+    KeyHint::of(KeyAction::UnstageAll, "Unstage all").when(HintWhen::Staged),
+    KeyHint::of(KeyAction::AddFiles, "Add / undo add").when(HintWhen::AddableSelected),
+    KeyHint::of(KeyAction::RevertFiles, "Revert").when(HintWhen::Revertable),
+    KeyHint::of(KeyAction::ShowConflictDetails, "Conflict details")
+        .when(HintWhen::ConflictSelected),
+    KeyHint::of(KeyAction::Blame, "Blame").when(HintWhen::VersionedFile),
+    KeyHint::of(KeyAction::FileHistory, "File history").when(HintWhen::VersionedSelection),
+    KeyHint::of(KeyAction::ToggleFlatView, "Flat view").when(HintWhen::DirSelected),
     KeyHint::of(KeyAction::Filter, "Filter files"),
-    KeyHint::of(KeyAction::Escape, "Clear filter"),
+    KeyHint::of(KeyAction::Escape, "Clear filter").when(HintWhen::FilterActive),
     KeyHint::of(KeyAction::Commit, "Commit"),
     KeyHint::of(KeyAction::UpdateWc, "Update"),
     KeyHint::of(KeyAction::SwitchBranch, "Switch branch"),
@@ -439,12 +569,17 @@ const STATUS_DIFF_HINTS: &[KeyHint] = &[
 
 const STATUS_COMMIT_HINTS: &[KeyHint] = &[
     KeyHint::of(KeyAction::CommitConfirm, "Commit"),
-    KeyHint::raw("Tab", "Recent commit messages"),
+    KeyHint::raw("Tab", "Recent commit messages").when(HintWhen::CommitHistory),
     KeyHint::of(KeyAction::Escape, "Back to files"),
+    KeyHint::raw("Shift+Tab", "Previous pane"),
     KeyHint::raw("typing", "Edit the commit message"),
     KeyHint::raw("←/→", "Move cursor"),
     KeyHint::raw("Home / End", "Line start / end"),
     KeyHint::raw("Backspace", "Delete char"),
+    KeyHint::raw("F5", "Refresh"),
+    KeyHint::of(KeyAction::OpenFileFinder, "Find file"),
+    KeyHint::of(KeyAction::CancelOperation, "Cancel operation").when(HintWhen::Cancellable),
+    KeyHint::raw("Ctrl+C", "Quit"),
 ];
 
 const COMMIT_HISTORY_HINTS: &[KeyHint] = &[
@@ -454,40 +589,40 @@ const COMMIT_HISTORY_HINTS: &[KeyHint] = &[
 ];
 
 const LOG_LIST_HINTS: &[KeyHint] = &[
-    KeyHint::raw("j / k", "Move selection"),
-    KeyHint::raw("g / G", "First / last revision"),
-    KeyHint::raw("PgUp / PgDn", "Page up / down"),
-    KeyHint::of(KeyAction::OpenRevisionDiff, "Diff of revision"),
-    KeyHint::of(KeyAction::ToggleMark, "Mark / unmark"),
-    KeyHint::of(KeyAction::ViewCommitInfo, "Commit info"),
-    KeyHint::of(KeyAction::OpenChangedPaths, "Changed paths"),
-    KeyHint::of(KeyAction::UpdateToRevision, "Update to revision"),
+    KeyHint::raw("j / k", "Move selection").when(HintWhen::Items),
+    KeyHint::raw("g / G", "First / last revision").when(HintWhen::Items),
+    KeyHint::raw("PgUp / PgDn", "Page up / down").when(HintWhen::Items),
+    KeyHint::of(KeyAction::OpenRevisionDiff, "Diff of revision").when(HintWhen::Selection),
+    KeyHint::of(KeyAction::ToggleMark, "Mark / unmark").when(HintWhen::Selection),
+    KeyHint::of(KeyAction::ViewCommitInfo, "Commit info").when(HintWhen::Selection),
+    KeyHint::of(KeyAction::OpenChangedPaths, "Changed paths").when(HintWhen::Selection),
+    KeyHint::of(KeyAction::UpdateToRevision, "Update to revision").when(HintWhen::Selection),
     KeyHint::of(KeyAction::Filter, "Search commits"),
     KeyHint::raw("Tab / Shift+Tab", "Cycle pane focus"),
     KeyHint::of(KeyAction::Escape, "Clear filter / back"),
 ];
 
 const LOG_DETAIL_HINTS: &[KeyHint] = &[
-    KeyHint::raw("j / k", "Scroll details"),
-    KeyHint::raw("PgUp / PgDn", "Page details"),
-    KeyHint::raw("g / G", "Top / bottom"),
+    KeyHint::raw("j / k", "Scroll details").when(HintWhen::Items),
+    KeyHint::raw("PgUp / PgDn", "Page details").when(HintWhen::Items),
+    KeyHint::raw("g / G", "Top / bottom").when(HintWhen::Items),
     KeyHint::raw("Tab / Shift+Tab", "Back to list"),
-    KeyHint::of(KeyAction::OpenRevisionDiff, "Diff of revision"),
-    KeyHint::of(KeyAction::ToggleMark, "Mark / unmark"),
-    KeyHint::of(KeyAction::ViewCommitInfo, "Commit info"),
-    KeyHint::of(KeyAction::OpenChangedPaths, "Changed paths"),
-    KeyHint::of(KeyAction::UpdateToRevision, "Update to revision"),
+    KeyHint::of(KeyAction::OpenRevisionDiff, "Diff of revision").when(HintWhen::Selection),
+    KeyHint::of(KeyAction::ToggleMark, "Mark / unmark").when(HintWhen::Selection),
+    KeyHint::of(KeyAction::ViewCommitInfo, "Commit info").when(HintWhen::Selection),
+    KeyHint::of(KeyAction::OpenChangedPaths, "Changed paths").when(HintWhen::Selection),
+    KeyHint::of(KeyAction::UpdateToRevision, "Update to revision").when(HintWhen::Selection),
     KeyHint::of(KeyAction::Filter, "Search commits"),
     KeyHint::of(KeyAction::Escape, "Clear filter / back"),
 ];
 
 const PATCHES_HINTS: &[KeyHint] = &[
-    KeyHint::raw("j / k", "Move selection"),
-    KeyHint::raw("g / G", "First / last"),
-    KeyHint::raw("PgUp / PgDn", "Page up / down"),
-    KeyHint::raw("Enter / p", "Preview patch"),
-    KeyHint::of(KeyAction::ApplyPatch, "Apply patch"),
-    KeyHint::of(KeyAction::DeletePatch, "Delete patch"),
+    KeyHint::raw("j / k", "Move selection").when(HintWhen::Items),
+    KeyHint::raw("g / G", "First / last").when(HintWhen::Items),
+    KeyHint::raw("PgUp / PgDn", "Page up / down").when(HintWhen::Items),
+    KeyHint::raw("Enter / p", "Preview patch").when(HintWhen::Selection),
+    KeyHint::of(KeyAction::ApplyPatch, "Apply patch").when(HintWhen::Selection),
+    KeyHint::of(KeyAction::DeletePatch, "Delete patch").when(HintWhen::Selection),
     KeyHint::of(KeyAction::Escape, "Back to status"),
 ];
 
@@ -496,6 +631,7 @@ const IGNORE_HINTS: &[KeyHint] = &[
     KeyHint::raw("F5", "Reload from disk"),
     KeyHint::of(KeyAction::Escape, "Back to status"),
     KeyHint::raw("typing", "Edit .svnignore"),
+    KeyHint::raw("Ctrl+C", "Quit").when(HintWhen::IgnoreClean),
 ];
 
 const REPO_TREE_HINTS: &[KeyHint] = &[
@@ -542,7 +678,6 @@ const POPUP_BLAME_HINTS: &[KeyHint] = &[
     KeyHint::of(KeyAction::Filter, "Search text"),
     KeyHint::raw("n / N", "Next / previous match"),
     KeyHint::raw("Enter", "Diff of line's revision"),
-    KeyHint::of(KeyAction::Help, "Full help"),
     KeyHint::raw("Esc / q", "Close / clear search"),
 ];
 
@@ -554,7 +689,6 @@ const POPUP_FILE_LOG_HINTS: &[KeyHint] = &[
     KeyHint::of(KeyAction::Blame, "Blame file"),
     KeyHint::of(KeyAction::ToggleStopOnCopy, "Stop at copy"),
     KeyHint::raw("Ctrl+d / Ctrl+u", "Scroll message"),
-    KeyHint::of(KeyAction::Help, "Full help"),
     KeyHint::raw("Esc / q", "Close"),
 ];
 
@@ -1114,6 +1248,79 @@ mod tests {
     }
 
     #[test]
+    fn hint_state_gates_every_condition() {
+        let none = HintState::default();
+        assert!(none.allows(HintWhen::Always));
+        let all_conditions = [
+            HintWhen::Selection,
+            HintWhen::FileSelected,
+            HintWhen::DirSelected,
+            HintWhen::ConflictSelected,
+            HintWhen::AddableSelected,
+            HintWhen::Revertable,
+            HintWhen::Stageable,
+            HintWhen::Staged,
+            HintWhen::FilterActive,
+            HintWhen::Items,
+            HintWhen::CommitHistory,
+            HintWhen::Cancellable,
+            HintWhen::DiffContent,
+            HintWhen::IgnoreClean,
+            HintWhen::VersionedSelection,
+            HintWhen::VersionedFile,
+        ];
+        for when in all_conditions {
+            assert!(!none.allows(when), "{when:?}");
+        }
+        let all = HintState {
+            has_selection: true,
+            selection_is_file: true,
+            selection_is_dir: true,
+            selection_conflicted: true,
+            selection_addable: true,
+            selection_versioned: true,
+            has_revert_target: true,
+            has_stageable: true,
+            has_staged: true,
+            has_filter: true,
+            has_items: true,
+            has_commit_history: true,
+            cancellable_operation: true,
+            has_diff: true,
+            ignore_clean: true,
+        };
+        for when in all_conditions {
+            assert!(all.allows(when), "{when:?}");
+        }
+        // composite versioned predicates need both halves
+        let dir_only = HintState {
+            has_selection: true,
+            selection_is_dir: true,
+            selection_versioned: false,
+            ..all
+        };
+        assert!(!dir_only.allows(HintWhen::VersionedSelection));
+        assert!(!dir_only.allows(HintWhen::VersionedFile));
+        let unversioned_file = HintState {
+            has_selection: true,
+            selection_is_file: true,
+            selection_versioned: false,
+            ..all
+        };
+        assert!(!unversioned_file.allows(HintWhen::VersionedFile));
+        assert!(!unversioned_file.allows(HintWhen::VersionedSelection));
+        // VersionedFile also requires an actual selection
+        let no_selection = HintState {
+            has_selection: false,
+            selection_is_file: true,
+            selection_versioned: true,
+            ..all
+        };
+        assert!(!no_selection.allows(HintWhen::VersionedFile));
+        assert!(!no_selection.allows(HintWhen::VersionedSelection));
+    }
+
+    #[test]
     fn bindings_list_is_nonempty() {
         let groups = all_binding_groups();
         assert!(groups.len() >= 5);
@@ -1206,31 +1413,7 @@ mod tests {
 
         // every context exposes at least one hint, and every hint table
         // resolves to actual labels/descriptions
-        let contexts = [
-            HintContext::StatusTree,
-            HintContext::StatusDiff,
-            HintContext::StatusCommit,
-            HintContext::CommitHistory,
-            HintContext::LogList,
-            HintContext::LogDetail,
-            HintContext::Patches,
-            HintContext::IgnoreEditor,
-            HintContext::RepoTree,
-            HintContext::RepoPreview,
-            HintContext::PopupDiff,
-            HintContext::PopupBlame,
-            HintContext::PopupFileLog,
-            HintContext::PopupFileFinder,
-            HintContext::PopupConfirm,
-            HintContext::PopupMessage,
-            HintContext::PopupOutput,
-            HintContext::PopupSwitch,
-            HintContext::PopupLogSearch,
-            HintContext::PopupStatusFilter,
-            HintContext::PopupHelp,
-            HintContext::PopupChangedPaths,
-        ];
-        for ctx in contexts {
+        for ctx in ALL_HINT_CONTEXTS {
             let groups = context_hint_groups(ctx);
             assert!(!groups.is_empty(), "{ctx:?}");
             for g in groups {

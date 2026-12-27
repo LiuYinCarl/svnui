@@ -122,6 +122,11 @@ impl CommitComponent {
         self.history_open
     }
 
+    /// Whether there are any recent commit messages to pick from.
+    pub fn has_history(&self) -> bool {
+        !self.history.is_empty()
+    }
+
     /// Tell the picker which author is the current user. `None` (the
     /// author could not be determined) leaves every row unmarked, i.e.
     /// the picker degrades to the plain newest-messages list.

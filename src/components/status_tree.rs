@@ -5,7 +5,7 @@
 use super::status_flat;
 use super::{Context, DrawableComponent, EventState};
 use crate::ignore_filter::IgnoreFilter;
-use crate::keys::{KeyAction, key_match};
+use crate::keys::{HintState, KeyAction, key_match};
 use crate::queue::{ConfirmAction, InternalEvent};
 use crate::strings::{self, TITLE};
 use crate::svn::models::{StatusEntry, TreeItem, TreeItemKind};
@@ -423,6 +423,60 @@ impl StatusTreeComponent {
 
     pub fn staged_count(&self) -> usize {
         self.staged.len()
+    }
+
+    /// Read-only availability snapshot for which-key hint filtering.
+    ///
+    /// Predicates are conservative: they only report an action unavailable
+    /// when it would clearly do nothing for the current selection/set.
+    pub fn hint_state(&self) -> HintState {
+        let mut state = HintState {
+            has_items: !self.visible.is_empty(),
+            has_staged: !self.staged.is_empty(),
+            has_filter: !self.filter.is_empty(),
+            has_stageable: self.entries.iter().any(stageable),
+            ..HintState::default()
+        };
+        let Some(item) = self.visible.get(self.selection) else {
+            return state;
+        };
+        state.has_selection = true;
+        let mut revertable = false;
+        match &item.kind {
+            TreeItemKind::File { entry } => {
+                state.selection_is_file = true;
+                if let Some(e) = self.entries.get(*entry) {
+                    state.selection_conflicted = e.is_conflicted();
+                    state.selection_addable = matches!(e.status, '?' | 'A');
+                    state.selection_versioned = e.status != '?';
+                    revertable = e.status != '?';
+                }
+            }
+            TreeItemKind::Dir { .. } => {
+                state.selection_is_dir = true;
+                let own = self.entry_for_path(&item.path);
+                state.selection_conflicted = own.is_some_and(|e| e.is_conflicted());
+                state.selection_versioned = !own.is_some_and(|e| e.status == '?');
+                let prefix = format!("{}/", item.path);
+                state.selection_addable = own.is_some_and(|e| matches!(e.status, '?' | 'A'))
+                    || self.entries.iter().any(|e| {
+                        !e.is_dir && e.path.starts_with(&prefix) && matches!(e.status, '?' | 'A')
+                    });
+                revertable = own.is_some_and(|e| e.status != '?')
+                    || self
+                        .entries
+                        .iter()
+                        .any(|e| !e.is_dir && e.path.starts_with(&prefix) && e.status != '?');
+            }
+        }
+        state.has_revert_target = if self.staged.is_empty() {
+            revertable
+        } else {
+            self.entries
+                .iter()
+                .any(|e| self.staged.contains(&e.path) && e.status != '?')
+        };
+        state
     }
 
     /// All changed files as (status char, path), sorted by path.
@@ -3012,5 +3066,129 @@ mod perf_tests {
             el < Duration::from_secs(5),
             "commit expansion/status lookup over 100k files took {el:?}; O(n^2) regression?"
         );
+    }
+
+    #[test]
+    fn hint_state_reflects_selection_filter_and_dir_rules() {
+        fn local_comp(entries: Vec<StatusEntry>) -> StatusTreeComponent {
+            let q = crate::queue::Queue::new();
+            let ctx = Context {
+                queue: q,
+                theme: Theme::default(),
+            };
+            let mut c = StatusTreeComponent::new(&ctx);
+            c.update(entries);
+            c
+        }
+        fn local_entry(status: char, path: &str) -> StatusEntry {
+            StatusEntry {
+                status,
+                props_status: ' ',
+                tree_conflict: ' ',
+                path: path.into(),
+                is_dir: std::path::Path::new(path).is_dir(),
+                ..Default::default()
+            }
+        }
+        fn local_dir(status: char, path: &str) -> StatusEntry {
+            StatusEntry {
+                status,
+                props_status: ' ',
+                tree_conflict: ' ',
+                path: path.into(),
+                is_dir: true,
+                ..Default::default()
+            }
+        }
+        let mut c = local_comp(vec![
+            local_entry('M', "main.rs"),
+            local_entry('?', "new.txt"),
+            local_entry('C', "conflict.txt"),
+        ]);
+        c.selection = c
+            .visible
+            .iter()
+            .position(|t| t.path == "main.rs")
+            .expect("main.rs visible");
+        let st = c.hint_state();
+        assert!(st.has_items && st.has_selection && st.selection_is_file);
+        assert!(st.selection_versioned);
+        assert!(st.has_stageable);
+        assert!(st.has_revert_target);
+        assert!(!st.selection_conflicted && !st.selection_addable && !st.has_staged);
+        assert!(!st.has_filter);
+
+        // active filter
+        c.set_filter("main".into());
+        assert!(c.hint_state().has_filter);
+        c.set_filter(String::new());
+
+        // unversioned file: addable, not versioned
+        c.selection = c.visible.iter().position(|t| t.path == "new.txt").unwrap();
+        let st = c.hint_state();
+        assert!(st.selection_addable);
+        assert!(!st.selection_versioned);
+        assert!(!st.has_revert_target);
+
+        // conflicted file
+        c.selection = c
+            .visible
+            .iter()
+            .position(|t| t.path == "conflict.txt")
+            .unwrap();
+        assert!(c.hint_state().selection_conflicted);
+
+        // staged set enables Staged and keeps a revert target
+        c.set_staged(&["main.rs".to_string()]);
+        let st = c.hint_state();
+        assert!(st.has_staged);
+        assert!(st.has_revert_target);
+
+        // versioned directory without its own entry: revertable via children
+        let mut cdir = local_comp(vec![local_entry('M', "src/main.rs")]);
+        cdir.selection = cdir.visible.iter().position(|t| t.path == "src").unwrap();
+        let st = cdir.hint_state();
+        assert!(st.selection_is_dir);
+        assert!(st.selection_versioned);
+        assert!(!st.selection_addable);
+        assert!(st.has_revert_target);
+
+        // directory with an unversioned child is addable
+        let mut c2 = local_comp(vec![local_dir(' ', "src"), local_entry('?', "src/new.rs")]);
+        c2.selection = c2.visible.iter().position(|t| t.path == "src").unwrap();
+        let st = c2.hint_state();
+        assert!(st.selection_is_dir);
+        assert!(st.selection_addable);
+        assert!(st.selection_versioned);
+
+        // unversioned directory: addable, not versioned, nothing to revert
+        let mut c3 = local_comp(vec![local_dir('?', "newdir")]);
+        c3.selection = c3.visible.iter().position(|t| t.path == "newdir").unwrap();
+        let st = c3.hint_state();
+        assert!(st.selection_is_dir);
+        assert!(st.selection_addable);
+        assert!(!st.selection_versioned);
+        assert!(!st.has_revert_target);
+    }
+
+    /// `hint_state()` derives per-selection flags with linear scans; keep a
+    /// 100k-entry working copy inside a generous budget so a future change
+    /// cannot turn it into an O(n^2) path on every redraw.
+    #[test]
+    fn perf_hint_state_100k() {
+        let (mut c, _q) = comp();
+        c.update(ts::gen_status_entries(100_000, false));
+        c.selection = c
+            .visible
+            .iter()
+            .position(|t| t.path == "src")
+            .expect("src dir visible");
+        let t = Instant::now();
+        let st = c.hint_state();
+        let el = t.elapsed();
+        assert!(st.has_items);
+        assert!(st.has_selection);
+        assert!(st.selection_is_dir);
+        assert!(el < Duration::from_secs(1), "hint_state(100k) took {el:?}");
     }
 }

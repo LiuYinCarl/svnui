@@ -13,7 +13,7 @@ use crate::components::{
     repo_info,
     which_key::{self, WhichKeyState},
 };
-use crate::keys::{HintContext, KeyAction, key_match};
+use crate::keys::{HintContext, HintState, KeyAction, key_match};
 use crate::popups::diff::DiffSource;
 use crate::popups::{DiffPopup, OutputPopup, Popup};
 use crate::queue::{ConfirmAction, InternalEvent, NeedsUpdate, Queue, Tab};
@@ -225,6 +225,15 @@ fn patch_header(path: &std::path::Path, content: &str) -> Vec<String> {
         patch_name(path),
         patches::human_size(content.len() as u64)
     )]
+}
+
+/// Whether a running mutation label can be cancelled via `Ctrl+x`
+/// (`svn update` / `svn switch` / `svn cleanup`, see
+/// `App::request_cancel_operation`).
+fn is_cancellable_label(label: &str) -> bool {
+    label.starts_with("svn update")
+        || label.starts_with("svn switch")
+        || label.starts_with("svn cleanup")
 }
 
 pub struct App {
@@ -712,6 +721,49 @@ impl App {
         }
     }
 
+    /// Read-only availability snapshot for the which-key panel. Per-tab
+    /// fields only carry the active context's state (tree state for Status,
+    /// visible log rows for Log, patch entries for Patches) so predicates
+    /// from one tab never leak into another; cross-tab fields (commit
+    /// history / cancellable operation / ignore-clean) are always filled.
+    fn which_key_state(&self) -> HintState {
+        let mut state = HintState {
+            has_commit_history: self.status.commit.has_history(),
+            cancellable_operation: self.has_cancellable_operation(),
+            ignore_clean: !self.ignore.is_dirty(),
+            ..HintState::default()
+        };
+        match self.active_tab {
+            Tab::Status => {
+                state = self.status.tree.hint_state();
+                state.has_commit_history = self.status.commit.has_history();
+                state.cancellable_operation = self.has_cancellable_operation();
+                state.ignore_clean = !self.ignore.is_dirty();
+                state.has_diff = self.status.diff.has_content();
+            }
+            Tab::Log => {
+                state.has_items = self.log.visible_len() > 0;
+                state.has_selection = self.log.selection_entry().is_some();
+            }
+            Tab::Patches => {
+                state.has_items = !self.patches.entries.is_empty();
+                state.has_selection = self.patches.selection_entry().is_some();
+            }
+            Tab::Ignore | Tab::Repo => {}
+        }
+        state
+    }
+
+    /// Whether a currently running working-copy mutation can be cancelled
+    /// (`svn update` / `switch` / `cleanup`, see `request_cancel_operation`).
+    fn has_cancellable_operation(&self) -> bool {
+        self.pending_mutations > 0
+            && self
+                .operation
+                .as_ref()
+                .is_some_and(|(label, _)| is_cancellable_label(label))
+    }
+
     /// Switch the active tab; entering the patches tab reloads the list
     /// (a cheap local dir read) so it never shows stale entries. Entering
     /// the ignore tab likewise reloads the file from disk (refused while
@@ -767,10 +819,7 @@ impl App {
             self.show_info("No cancellable operation is running".to_string());
             return;
         };
-        let cancellable = label.starts_with("svn update")
-            || label.starts_with("svn switch")
-            || label.starts_with("svn cleanup");
-        if !cancellable {
+        if !is_cancellable_label(label) {
             self.show_info(format!(
                 "{label} cannot be cancelled safely — wait for it to finish"
             ));
@@ -2070,7 +2119,8 @@ impl App {
         // above the status bar (main excludes the status bar row)
         if self.which_key.is_visible() {
             let ctx = self.which_key_context();
-            which_key::draw_which_key(f, main, &self.ctx.theme, ctx);
+            let state = self.which_key_state();
+            which_key::draw_which_key(f, main, &self.ctx.theme, ctx, &state);
         }
 
         // The commit input renders its own unicode-width aware cursor via
@@ -2097,10 +2147,7 @@ impl App {
             if let Some((label, started)) = &self.operation {
                 let elapsed = started.elapsed().as_secs();
                 spans.push(Span::styled(format!("{label} {elapsed}s"), theme.info));
-                if label.starts_with("svn update")
-                    || label.starts_with("svn switch")
-                    || label.starts_with("svn cleanup")
-                {
+                if is_cancellable_label(label) {
                     spans.push(Span::styled(" (ctrl+x cancel)", theme.dim));
                 }
             } else {
@@ -5773,6 +5820,124 @@ mod tests {
     }
 
     #[test]
+    fn which_key_state_tracks_selection_log_patches_commit_and_cancel() {
+        let mut app = repo_less_app();
+        let st = app.which_key_state();
+        assert!(!st.has_items);
+        assert!(!st.has_selection);
+        assert!(st.ignore_clean);
+        assert!(!st.has_commit_history);
+        assert!(!st.cancellable_operation);
+        assert!(!st.has_diff);
+
+        app.handle_async(AsyncSvnNotification::Status(
+            0,
+            Ok(vec![entry('M', "a.txt"), entry('?', "new.txt")]),
+        ));
+        let st = app.which_key_state();
+        assert!(st.has_items);
+        assert!(st.has_selection);
+        assert!(st.selection_is_file);
+        assert!(st.selection_versioned);
+        assert!(st.has_stageable);
+        assert!(st.has_revert_target);
+        assert!(!st.selection_addable);
+
+        // move to the unversioned file: addable, no longer revertable
+        app.status.tree.event(&ts_key(KeyCode::Char('j'))).unwrap();
+        assert_eq!(
+            app.status.tree.selection_entry().map(|e| e.path.as_str()),
+            Some("new.txt")
+        );
+        let st = app.which_key_state();
+        assert!(st.selection_addable);
+        assert!(!st.selection_versioned);
+        assert!(!st.has_revert_target);
+
+        // staging a modified file enables UnstageAll and keeps revert target
+        app.status.tree.set_staged(&["a.txt".to_string()]);
+        let st = app.which_key_state();
+        assert!(st.has_staged);
+        assert!(st.has_revert_target);
+
+        // diff content feeds the StatusDiff context; loading hides it again
+        // even though the old parsed rows are still cached
+        let parsed = parse_diff_content("Index: a\n===\n@@ -1 +1 @@\n-a\n+b\n");
+        app.status.diff.set_prepared("a.txt".to_string(), parsed);
+        assert!(app.which_key_state().has_diff);
+        app.status.diff.set_loading("a.txt".to_string());
+        assert!(!app.which_key_state().has_diff);
+
+        // log tab state comes from log entries / selection
+        app.handle_async(AsyncSvnNotification::Log(
+            0,
+            Ok(vec![log_entry(3, "three")]),
+        ));
+        app.active_tab = Tab::Log;
+        let st = app.which_key_state();
+        assert!(st.has_items);
+        assert!(st.has_selection);
+        app.log.entries.clear();
+        let st = app.which_key_state();
+        assert!(!st.has_items);
+        assert!(!st.has_selection);
+
+        // patches tab: only entries matter
+        app.active_tab = Tab::Patches;
+        app.patches.entries.clear();
+        let st = app.which_key_state();
+        assert!(!st.has_items);
+        assert!(!st.has_selection);
+        app.patches
+            .entries
+            .push(crate::components::patches::PatchFile {
+                name: "p.patch".into(),
+                path: "/tmp/p.patch".into(),
+                size: 1,
+                modified: None,
+            });
+        let st = app.which_key_state();
+        assert!(st.has_items);
+        assert!(st.has_selection);
+        app.patches.entries.clear();
+
+        // commit history availability (the log feed above stocked it)
+        app.active_tab = Tab::Status;
+        assert!(app.which_key_state().has_commit_history);
+        app.status.commit.set_history(vec![HistoryEntry {
+            message: "m".into(),
+            author: "a".into(),
+        }]);
+        assert!(app.which_key_state().has_commit_history);
+
+        // .svnignore editor dirty state flips ignore_clean
+        app.active_tab = Tab::Ignore;
+        assert!(app.which_key_state().ignore_clean);
+        app.handle_input(&ts_key(KeyCode::Char('a'))).unwrap();
+        assert!(!app.which_key_state().ignore_clean);
+        app.active_tab = Tab::Status;
+
+        // cancellable operation mirrors request_cancel_operation's rule
+        app.pending_mutations = 1;
+        for label in [
+            "svn update file",
+            "svn update -r 5 a.txt",
+            "svn switch ^/branches/x",
+            "svn cleanup",
+        ] {
+            app.operation = Some((label.into(), Instant::now()));
+            assert!(
+                app.which_key_state().cancellable_operation,
+                "{label} should be cancellable"
+            );
+        }
+        app.operation = Some(("svn commit".into(), Instant::now()));
+        assert!(!app.which_key_state().cancellable_operation);
+        app.pending_mutations = 0;
+        assert!(!app.which_key_state().cancellable_operation);
+    }
+
+    #[test]
     fn which_key_hides_on_paste_resize_and_fatal_errors() {
         let mut app = repo_less_app();
         app.status.set_focus(PaneFocus::Commit);
@@ -5885,6 +6050,12 @@ mod tests {
     #[test]
     fn which_key_draws_bottom_aligned_above_status_bar() {
         let mut app = repo_less_app();
+        // Seed a modified file so the dynamic state includes selection-based
+        // hints (stage/diff/blame/...).
+        app.handle_async(AsyncSvnNotification::Status(
+            0,
+            Ok(vec![entry('M', "a.txt")]),
+        ));
         let t = test_support::render(100, 30, |f| app.draw(f).unwrap());
         assert!(!test_support::dump(&t).contains("Which-key"));
 
