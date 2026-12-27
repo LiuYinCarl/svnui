@@ -78,6 +78,7 @@ src/
 │   │                 Ctrl+s 保存并触发状态刷新；dirty 时 F5 拒绝重载；Esc 返回状态页）
 │   ├── text_search.rs 可复用的增量搜索状态（diff/blame 弹窗共用）
 │   ├── text_view.rs  可滚动文本视图基座（滚动/横滚/搜索/footer 布局;diff/blame 共用）
+│   ├── which_key.rs  非模态快捷键提示面板（Ctrl+h 开关，按上下文显示静态提示表，底部状态栏上方）
 │   └── help.rs       帮助弹窗
 ├── popups/           确认 / 消息 / 输出查看 / 全屏 Diff / 变更路径选择弹窗（enum Popup 分发，无 downcast）
 ├── ui/               渲染辅助（滚动、行绘制、弹窗矩形）+ 主题

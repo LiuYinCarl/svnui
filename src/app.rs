@@ -11,12 +11,13 @@ use crate::components::{
     patches::{self, PatchesComponent},
     repo::{self, RepoBrowser},
     repo_info,
+    which_key::{self, WhichKeyState},
 };
-use crate::keys::{KeyAction, key_match};
+use crate::keys::{HintContext, KeyAction, key_match};
 use crate::popups::diff::DiffSource;
 use crate::popups::{DiffPopup, OutputPopup, Popup};
 use crate::queue::{ConfirmAction, InternalEvent, NeedsUpdate, Queue, Tab};
-use crate::status::StatusTab;
+use crate::status::{PaneFocus, StatusTab};
 use crate::strings::MSG;
 use crate::svn::models::{
     BlameLine, ConflictDetails, Credential, LogEntry, PreparedDiff, RemoteStatus,
@@ -311,6 +312,8 @@ pub struct App {
     /// The SVN author this client commits as, used by the commit-message
     /// picker to separate the user's own commits from everyone else's
     pub me: Option<String>,
+    /// Non-modal shortcut hint panel (toggled by Ctrl+h)
+    which_key: WhichKeyState,
 }
 
 impl App {
@@ -357,6 +360,7 @@ impl App {
             auth_creds: None,
             learn_author_from: None,
             me: None,
+            which_key: WhichKeyState::new(),
         }
     }
 
@@ -572,6 +576,16 @@ impl App {
     // ----- event dispatch -----
 
     pub fn handle_input(&mut self, ev: &Event) -> Result<(), String> {
+        // The hint panel is non-modal: any input hides it and then continues
+        // through the normal dispatch. Ctrl+h toggles it globally, before
+        // popups and text inputs get a chance to swallow/typing the key.
+        if let Event::Key(k) = ev
+            && key_match(k, KeyAction::ToggleWhichKey)
+        {
+            self.which_key.toggle();
+            return Ok(());
+        }
+        self.which_key.hide();
         // Popups get the first chance; while one is open, tab interaction
         // is blocked entirely.
         if let Some(popup) = self.popups.last_mut() {
@@ -651,6 +665,51 @@ impl App {
         // handle_global_key; log: its own event); they never switch tabs
         // — that's what 1/2/3 are for
         Ok(())
+    }
+
+    /// The shortcut context for the which-key panel. Popups take precedence
+    /// (they are modal); otherwise it follows the active tab and its focused
+    /// pane (including the commit input's modal message picker).
+    fn which_key_context(&self) -> HintContext {
+        if let Some(popup) = self.popups.last() {
+            return match popup {
+                Popup::Confirm(_) => HintContext::PopupConfirm,
+                Popup::Msg(_) => HintContext::PopupMessage,
+                Popup::Help(_) => HintContext::PopupHelp,
+                Popup::Output(_) => HintContext::PopupOutput,
+                Popup::Diff(_) => HintContext::PopupDiff,
+                Popup::Blame(_) => HintContext::PopupBlame,
+                Popup::FileLog(_) => HintContext::PopupFileLog,
+                Popup::FileFinder(_) => HintContext::PopupFileFinder,
+                Popup::LogSearch(_) => HintContext::PopupLogSearch,
+                Popup::StatusFilter(_) => HintContext::PopupStatusFilter,
+                Popup::Switch(_) => HintContext::PopupSwitch,
+                Popup::ChangedPaths(_) => HintContext::PopupChangedPaths,
+            };
+        }
+        match self.active_tab {
+            Tab::Status => match self.status.focus {
+                PaneFocus::Tree => HintContext::StatusTree,
+                PaneFocus::Diff => HintContext::StatusDiff,
+                PaneFocus::Commit => {
+                    if self.status.commit.history_picker_open() {
+                        HintContext::CommitHistory
+                    } else {
+                        HintContext::StatusCommit
+                    }
+                }
+            },
+            Tab::Log => match self.log.focus {
+                log::LogPane::List => HintContext::LogList,
+                log::LogPane::Detail => HintContext::LogDetail,
+            },
+            Tab::Patches => HintContext::Patches,
+            Tab::Ignore => HintContext::IgnoreEditor,
+            Tab::Repo => match self.repo.focus {
+                repo::RepoPane::Tree => HintContext::RepoTree,
+                repo::RepoPane::Preview => HintContext::RepoPreview,
+            },
+        }
     }
 
     /// Switch the active tab; entering the patches tab reloads the list
@@ -2005,6 +2064,13 @@ impl App {
         for popup in &self.popups {
             let rect = popup.rect(area);
             popup.draw(f, rect)?;
+        }
+
+        // which-key shortcut panel: non-modal top layer, bottom-aligned
+        // above the status bar (main excludes the status bar row)
+        if self.which_key.is_visible() {
+            let ctx = self.which_key_context();
+            which_key::draw_which_key(f, main, &self.ctx.theme, ctx);
         }
 
         // The commit input renders its own unicode-width aware cursor via
@@ -5623,5 +5689,238 @@ mod tests {
             code,
             crossterm::event::KeyModifiers::NONE,
         ))
+    }
+
+    fn ctrl_key(code: crossterm::event::KeyCode) -> crossterm::event::Event {
+        crossterm::event::Event::Key(crossterm::event::KeyEvent::new(
+            code,
+            crossterm::event::KeyModifiers::CONTROL,
+        ))
+    }
+
+    /// App without a real SVN working copy (runs even where svn is absent).
+    fn repo_less_app() -> App {
+        let (tx, _rx) = unbounded();
+        let queue = Queue::new();
+        let ctx = Context {
+            queue: queue.clone(),
+            theme: Theme::default(),
+        };
+        let cwd = std::env::temp_dir();
+        let svn = crate::svn::Svn::new(cwd.clone(), tx);
+        App::new(cwd, svn, ctx)
+    }
+
+    #[test]
+    fn which_key_toggles_with_ctrl_h_and_hides_on_next_input() {
+        let mut app = repo_less_app();
+        assert!(!app.which_key.is_visible());
+
+        app.handle_input(&ctrl_key(KeyCode::Char('h'))).unwrap();
+        assert!(app.which_key.is_visible());
+        app.handle_input(&ctrl_key(KeyCode::Char('h'))).unwrap();
+        assert!(!app.which_key.is_visible());
+        app.handle_input(&ctrl_key(KeyCode::Char('h'))).unwrap();
+        assert!(app.which_key.is_visible());
+
+        // any other key hides the panel and is still handled normally
+        app.handle_input(&ts_key(KeyCode::Char('?'))).unwrap();
+        assert!(!app.which_key.is_visible());
+        app.handle_queue_events();
+        assert!(matches!(app.popups.last(), Some(Popup::Help(_))));
+    }
+
+    #[test]
+    fn ctrl_h_works_in_text_inputs_and_over_popups() {
+        let mut app = repo_less_app();
+
+        // commit input focused: Ctrl+h toggles the panel, plain 'h' edits text
+        app.status.set_focus(PaneFocus::Commit);
+        app.handle_input(&ctrl_key(KeyCode::Char('h'))).unwrap();
+        assert!(app.which_key.is_visible());
+        assert_eq!(app.status.commit.text(), "");
+        app.handle_input(&ts_key(KeyCode::Char('h'))).unwrap();
+        assert!(!app.which_key.is_visible());
+        assert_eq!(app.status.commit.text(), "h");
+
+        // .svnignore editor: Ctrl+h is intercepted before the textarea (so
+        // it no longer acts as the textarea's delete_char there), typing
+        // still works and the next key is passed through normally
+        app.status.set_focus(PaneFocus::Tree);
+        app.active_tab = Tab::Ignore;
+        app.handle_input(&ts_key(KeyCode::Char('a'))).unwrap();
+        app.handle_input(&ts_key(KeyCode::Char('b'))).unwrap();
+        assert_eq!(app.ignore.content(), "ab");
+        app.handle_input(&ctrl_key(KeyCode::Char('h'))).unwrap();
+        assert!(app.which_key.is_visible());
+        assert_eq!(app.ignore.content(), "ab");
+        app.handle_input(&ts_key(KeyCode::Char('h'))).unwrap();
+        assert!(!app.which_key.is_visible());
+        assert_eq!(app.ignore.content(), "abh");
+
+        // popup open: Ctrl+h toggles the panel, the next key still reaches
+        // the popup
+        app.active_tab = Tab::Status;
+        let ctx = app.ctx.clone();
+        app.push_popup(Popup::msg(&ctx, "hello".into(), false));
+        app.handle_input(&ctrl_key(KeyCode::Char('h'))).unwrap();
+        assert!(app.which_key.is_visible());
+        assert_eq!(app.popups.len(), 1);
+        app.handle_input(&ts_key(KeyCode::Char('x'))).unwrap();
+        assert!(!app.which_key.is_visible());
+        app.handle_queue_events();
+        assert!(app.popups.is_empty());
+    }
+
+    #[test]
+    fn which_key_hides_on_paste_resize_and_fatal_errors() {
+        let mut app = repo_less_app();
+        app.status.set_focus(PaneFocus::Commit);
+
+        // resize hides the panel without being consumed
+        app.handle_input(&ctrl_key(KeyCode::Char('h'))).unwrap();
+        assert!(app.which_key.is_visible());
+        app.handle_input(&Event::Resize(80, 24)).unwrap();
+        assert!(!app.which_key.is_visible());
+
+        // paste hides the panel and still reaches the commit textarea
+        app.handle_input(&ctrl_key(KeyCode::Char('h'))).unwrap();
+        app.handle_input(&Event::Paste("hi".into())).unwrap();
+        assert!(!app.which_key.is_visible());
+        assert_eq!(app.status.commit.text(), "hi");
+
+        // fatal_error + empty popup stack quits on input; Ctrl+h still
+        // toggles the panel once instead of quitting immediately
+        let mut app = repo_less_app();
+        app.fatal_error = Some("boom".into());
+        app.handle_input(&ctrl_key(KeyCode::Char('h'))).unwrap();
+        assert!(app.which_key.is_visible());
+        assert!(!app.quitting);
+        app.handle_input(&ts_key(KeyCode::Char('x'))).unwrap();
+        assert!(!app.which_key.is_visible());
+        assert!(app.quitting);
+    }
+
+    #[test]
+    fn which_key_context_follows_tab_focus_and_popup() {
+        let mut app = repo_less_app();
+        assert_eq!(app.which_key_context(), HintContext::StatusTree);
+        app.status.set_focus(PaneFocus::Diff);
+        assert_eq!(app.which_key_context(), HintContext::StatusDiff);
+        app.status.set_focus(PaneFocus::Commit);
+        assert_eq!(app.which_key_context(), HintContext::StatusCommit);
+
+        // the commit input's modal recent-message picker is its own context
+        app.status.commit.set_history(vec![HistoryEntry {
+            message: "fix: thing".into(),
+            author: "alice".into(),
+        }]);
+        app.handle_input(&ts_key(KeyCode::Tab)).unwrap();
+        assert!(app.status.commit.history_picker_open());
+        assert_eq!(app.which_key_context(), HintContext::CommitHistory);
+        app.handle_input(&ts_key(KeyCode::Esc)).unwrap();
+        assert!(!app.status.commit.history_picker_open());
+        assert_eq!(app.which_key_context(), HintContext::StatusCommit);
+
+        app.active_tab = Tab::Log;
+        app.log.focus = crate::components::log::LogPane::List;
+        assert_eq!(app.which_key_context(), HintContext::LogList);
+        app.log.focus = crate::components::log::LogPane::Detail;
+        assert_eq!(app.which_key_context(), HintContext::LogDetail);
+
+        app.active_tab = Tab::Patches;
+        assert_eq!(app.which_key_context(), HintContext::Patches);
+        app.active_tab = Tab::Ignore;
+        assert_eq!(app.which_key_context(), HintContext::IgnoreEditor);
+        app.active_tab = Tab::Repo;
+        app.repo.focus = crate::components::repo::RepoPane::Tree;
+        assert_eq!(app.which_key_context(), HintContext::RepoTree);
+        app.repo.focus = crate::components::repo::RepoPane::Preview;
+        assert_eq!(app.which_key_context(), HintContext::RepoPreview);
+
+        // every popup variant maps to its own context; the topmost wins
+        let ctx = app.ctx.clone();
+        let cases = vec![
+            (
+                Popup::confirm(&ctx, "m".into(), ConfirmAction::Update),
+                HintContext::PopupConfirm,
+            ),
+            (
+                Popup::msg(&ctx, "m".into(), false),
+                HintContext::PopupMessage,
+            ),
+            (Popup::help(&ctx), HintContext::PopupHelp),
+            (
+                Popup::output(&ctx, "t".into(), "c"),
+                HintContext::PopupOutput,
+            ),
+            (
+                Popup::Diff(DiffPopup::new(&ctx, "t".into(), "c")),
+                HintContext::PopupDiff,
+            ),
+            (Popup::blame(&ctx, "f"), HintContext::PopupBlame),
+            (Popup::file_log(&ctx, "f"), HintContext::PopupFileLog),
+            (Popup::file_finder(&ctx), HintContext::PopupFileFinder),
+            (Popup::log_search(&ctx, ""), HintContext::PopupLogSearch),
+            (
+                Popup::status_filter(&ctx, ""),
+                HintContext::PopupStatusFilter,
+            ),
+            (Popup::switch(&ctx, "trunk"), HintContext::PopupSwitch),
+            (
+                Popup::changed_paths(&ctx, 1, vec![]),
+                HintContext::PopupChangedPaths,
+            ),
+        ];
+        for (popup, expected) in cases {
+            app.popups.clear();
+            app.push_popup(popup);
+            assert_eq!(app.which_key_context(), expected);
+            // and a second popup on top takes precedence
+            app.push_popup(Popup::msg(&ctx, "top".into(), false));
+            assert_eq!(app.which_key_context(), HintContext::PopupMessage);
+        }
+    }
+
+    #[test]
+    fn which_key_draws_bottom_aligned_above_status_bar() {
+        let mut app = repo_less_app();
+        let t = test_support::render(100, 30, |f| app.draw(f).unwrap());
+        assert!(!test_support::dump(&t).contains("Which-key"));
+
+        app.handle_input(&ctrl_key(KeyCode::Char('h'))).unwrap();
+        let t = test_support::render(100, 30, |f| app.draw(f).unwrap());
+        let s = test_support::dump(&t);
+        assert!(s.contains("Which-key · Status · Files"), "{s}");
+        assert!(s.contains("Stage / unstage"), "{s}");
+        assert!(s.contains("Quit"), "{s}");
+        let lines: Vec<&str> = s.lines().collect();
+        // row 29 is the status bar; the panel's bottom border sits at row 28
+        assert!(lines[29].contains("spc stage"), "{:?}", lines[29]);
+        assert!(lines[28].contains('└'), "{:?}", lines[28]);
+
+        // the next key hides the panel and still reaches the status tree
+        app.handle_input(&ts_key(KeyCode::Char('j'))).unwrap();
+        assert!(!app.which_key.is_visible());
+        let t2 = test_support::render(100, 30, |f| app.draw(f).unwrap());
+        assert!(!test_support::dump(&t2).contains("Which-key"));
+    }
+
+    #[test]
+    fn which_key_draws_in_popup_context_and_survives_degenerate_terminal() {
+        let mut app = repo_less_app();
+        let ctx = app.ctx.clone();
+        app.push_popup(Popup::confirm(&ctx, "sure?".into(), ConfirmAction::Update));
+        app.handle_input(&ctrl_key(KeyCode::Char('h'))).unwrap();
+        let t = test_support::render(100, 30, |f| app.draw(f).unwrap());
+        let s = test_support::dump(&t);
+        assert!(s.contains("Which-key · Confirm"), "{s}");
+        assert!(s.contains("Deny"), "{s}");
+        assert!(!s.contains("Switch tab"), "{s}");
+
+        // degenerate / tiny terminals never panic even with the panel shown
+        test_support::render(0, 30, |f| app.draw(f).unwrap());
+        test_support::render(80, 0, |f| app.draw(f).unwrap());
+        test_support::render(20, 5, |f| app.draw(f).unwrap());
     }
 }

@@ -108,6 +108,8 @@ pub enum KeyAction {
     ToggleWhitespace,
     /// Diff view: show the whole file behind the diff (`f`)
     ShowFile,
+    /// Show/hide the which-key shortcut hint panel (`Ctrl+h`)
+    ToggleWhichKey,
 }
 
 /// Central keybindings: every `KeyAction` maps to one or more keys.
@@ -207,6 +209,11 @@ pub fn key_match(ev: &KeyEvent, action: KeyAction) -> bool {
         KeyAction::PrevDiffFile => is_key(ev, KeyCode::Char('[')),
         KeyAction::ToggleWhitespace => is_key(ev, KeyCode::Char('w')),
         KeyAction::ShowFile => is_key(ev, KeyCode::Char('f')),
+        // Ctrl+h: global toggle for the hint panel (intercepted at the top
+        // of App::handle_input so it also works inside text inputs/popups)
+        KeyAction::ToggleWhichKey => {
+            ev.code == KeyCode::Char('h') && ev.modifiers.contains(KeyModifiers::CONTROL)
+        }
     }
 }
 
@@ -217,6 +224,465 @@ fn is_key(ev: &KeyEvent, code: KeyCode) -> bool {
         && !ev
             .modifiers
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+}
+
+/// A concise shortcut label shown in the which-key panel.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeyHint {
+    /// Human readable keys, e.g. `"space"`, `"Enter / d"`, `"Ctrl+h"`
+    pub keys: &'static str,
+    /// Short description shown next to the keys
+    pub short: &'static str,
+}
+
+impl KeyHint {
+    const fn of(action: KeyAction, short: &'static str) -> Self {
+        Self {
+            keys: action_label(action),
+            short,
+        }
+    }
+
+    const fn raw(keys: &'static str, short: &'static str) -> Self {
+        Self { keys, short }
+    }
+}
+
+/// Canonical display key label for an action. The exhaustive match forces
+/// every new `KeyAction` variant to get a label (no silent gap in the
+/// which-key panel).
+pub const fn action_label(action: KeyAction) -> &'static str {
+    match action {
+        KeyAction::MoveUp => "k / ↑",
+        KeyAction::MoveDown => "j / ↓",
+        KeyAction::MoveLeft => "h / ←",
+        KeyAction::MoveRight => "l / →",
+        KeyAction::PageUp => "PgUp / K",
+        KeyAction::PageDown => "PgDn / J",
+        KeyAction::Home => "g / Home",
+        KeyAction::End => "G / End",
+        KeyAction::Enter => "Enter",
+        KeyAction::Escape => "Esc",
+        KeyAction::Quit => "q / Ctrl+C",
+        KeyAction::ToggleStage => "space",
+        KeyAction::StageAll => "A",
+        KeyAction::UnstageAll => "U",
+        KeyAction::AddFiles => "a",
+        KeyAction::RevertFiles => "r",
+        KeyAction::ShowConflictDetails => "x",
+        KeyAction::CancelOperation => "Ctrl+x",
+        KeyAction::Commit => "c",
+        KeyAction::UpdateWc => "u",
+        KeyAction::CleanupWc => "C",
+        KeyAction::DiffFull => "d",
+        KeyAction::Blame => "b",
+        KeyAction::Filter => "/",
+        KeyAction::ToggleFlatView => "f",
+        KeyAction::SwitchBranch => "s",
+        KeyAction::Refresh => "F5 / R",
+        KeyAction::SwitchTabStatus => "1",
+        KeyAction::SwitchTabLog => "2",
+        KeyAction::SwitchTabPatches => "3",
+        KeyAction::SwitchTabIgnore => "4",
+        KeyAction::SwitchTabRepo => "5",
+        KeyAction::Help => "?",
+        KeyAction::RepoInfo => "i",
+        KeyAction::Confirm => "y / Y",
+        KeyAction::Deny => "n / N",
+        KeyAction::ClosePopup => "Esc",
+        KeyAction::FocusNext => "Tab",
+        KeyAction::FocusPrev => "Shift+Tab",
+        KeyAction::CommitConfirm => "Enter / Ctrl+s",
+        KeyAction::OpenRevisionDiff => "Enter / d",
+        KeyAction::UpdateToRevision => "o",
+        KeyAction::FileHistory => "t",
+        KeyAction::OpenFileFinder => "Ctrl+p",
+        KeyAction::ToggleMark => "space",
+        KeyAction::ViewCommitInfo => "v",
+        KeyAction::OpenChangedPaths => "p",
+        KeyAction::ToggleStopOnCopy => "c",
+        KeyAction::BlameFileFinder => "Ctrl+b",
+        KeyAction::IgnoreSave => "Ctrl+s",
+        KeyAction::SavePatch => "P",
+        KeyAction::PreviewPatch => "p",
+        KeyAction::ApplyPatch => "a",
+        KeyAction::DeletePatch => "d",
+        KeyAction::DetailScrollDown => "Ctrl+d",
+        KeyAction::DetailScrollUp => "Ctrl+u",
+        KeyAction::NextDiffFile => "]",
+        KeyAction::PrevDiffFile => "[",
+        KeyAction::ToggleWhitespace => "w",
+        KeyAction::ShowFile => "f",
+        KeyAction::ToggleWhichKey => "Ctrl+h",
+    }
+}
+
+/// The UI context whose shortcuts the which-key panel lists.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HintContext {
+    StatusTree,
+    StatusDiff,
+    StatusCommit,
+    CommitHistory,
+    LogList,
+    LogDetail,
+    Patches,
+    IgnoreEditor,
+    RepoTree,
+    RepoPreview,
+    PopupDiff,
+    PopupBlame,
+    PopupFileLog,
+    PopupFileFinder,
+    PopupConfirm,
+    PopupMessage,
+    PopupOutput,
+    PopupSwitch,
+    PopupLogSearch,
+    PopupStatusFilter,
+    PopupHelp,
+    PopupChangedPaths,
+}
+
+/// One titled group of hints shown by the which-key panel.
+pub struct HintGroup {
+    pub title: &'static str,
+    pub hints: &'static [KeyHint],
+}
+
+pub fn context_title(ctx: HintContext) -> &'static str {
+    match ctx {
+        HintContext::StatusTree => "Status · Files",
+        HintContext::StatusDiff => "Status · Diff",
+        HintContext::StatusCommit => "Status · Commit",
+        HintContext::CommitHistory => "Status · Commit history",
+        HintContext::LogList => "Log · Revisions",
+        HintContext::LogDetail => "Log · Details",
+        HintContext::Patches => "Patches",
+        HintContext::IgnoreEditor => ".svnignore editor",
+        HintContext::RepoTree => "Repository · Tree",
+        HintContext::RepoPreview => "Repository · Preview",
+        HintContext::PopupDiff => "Diff viewer",
+        HintContext::PopupBlame => "Blame",
+        HintContext::PopupFileLog => "File history",
+        HintContext::PopupFileFinder => "File finder",
+        HintContext::PopupConfirm => "Confirm",
+        HintContext::PopupMessage => "Message",
+        HintContext::PopupOutput => "Output",
+        HintContext::PopupSwitch => "Switch working copy",
+        HintContext::PopupLogSearch => "Search commits",
+        HintContext::PopupStatusFilter => "Filter status files",
+        HintContext::PopupHelp => "Help",
+        HintContext::PopupChangedPaths => "Changed paths",
+    }
+}
+
+const GLOBAL_HINTS: &[KeyHint] = &[
+    KeyHint::raw("1-5", "Switch tab"),
+    KeyHint::of(KeyAction::OpenFileFinder, "Find file"),
+    KeyHint::of(KeyAction::SavePatch, "Save patch"),
+    KeyHint::of(KeyAction::CleanupWc, "Clean up working copy"),
+    KeyHint::of(KeyAction::CancelOperation, "Cancel operation"),
+    KeyHint::of(KeyAction::RepoInfo, "Repository info"),
+    KeyHint::of(KeyAction::Refresh, "Refresh"),
+    KeyHint::of(KeyAction::Help, "Full help"),
+    KeyHint::of(KeyAction::Quit, "Quit"),
+];
+
+const STATUS_TREE_HINTS: &[KeyHint] = &[
+    KeyHint::raw("j / k", "Move selection"),
+    KeyHint::raw("g / G", "First / last"),
+    KeyHint::raw("PgUp / PgDn", "Page up / down"),
+    KeyHint::raw("h / l", "Collapse / expand dir"),
+    KeyHint::of(KeyAction::ToggleStage, "Stage / unstage"),
+    KeyHint::of(KeyAction::StageAll, "Stage all"),
+    KeyHint::of(KeyAction::UnstageAll, "Unstage all"),
+    KeyHint::of(KeyAction::AddFiles, "Add / undo add"),
+    KeyHint::of(KeyAction::RevertFiles, "Revert"),
+    KeyHint::of(KeyAction::ShowConflictDetails, "Conflict details"),
+    KeyHint::of(KeyAction::OpenRevisionDiff, "Diff / expand"),
+    KeyHint::of(KeyAction::Blame, "Blame"),
+    KeyHint::of(KeyAction::FileHistory, "File history"),
+    KeyHint::of(KeyAction::Filter, "Filter files"),
+    KeyHint::of(KeyAction::ToggleFlatView, "Flat view"),
+    KeyHint::of(KeyAction::Escape, "Clear filter"),
+    KeyHint::of(KeyAction::Commit, "Commit"),
+    KeyHint::of(KeyAction::UpdateWc, "Update"),
+    KeyHint::of(KeyAction::SwitchBranch, "Switch branch"),
+    KeyHint::raw("Tab / Shift+Tab", "Cycle pane focus"),
+];
+
+const STATUS_DIFF_HINTS: &[KeyHint] = &[
+    KeyHint::raw("j / k", "Scroll diff"),
+    KeyHint::raw("PgUp / PgDn", "Page diff"),
+    KeyHint::raw("h / l", "Scroll horizontally"),
+    KeyHint::raw("g / G", "Top / bottom"),
+    KeyHint::raw("[ / ]", "Previous / next file"),
+    KeyHint::of(KeyAction::ToggleWhitespace, "Whitespace only"),
+    KeyHint::of(KeyAction::ShowFile, "Whole file"),
+    KeyHint::of(KeyAction::OpenRevisionDiff, "Diff popup"),
+    KeyHint::of(KeyAction::ToggleStage, "Stage / unstage"),
+    KeyHint::of(KeyAction::StageAll, "Stage all"),
+    KeyHint::of(KeyAction::UnstageAll, "Unstage all"),
+    KeyHint::of(KeyAction::AddFiles, "Add / undo add"),
+    KeyHint::of(KeyAction::RevertFiles, "Revert"),
+    KeyHint::of(KeyAction::ShowConflictDetails, "Conflict details"),
+    KeyHint::of(KeyAction::Blame, "Blame"),
+    KeyHint::of(KeyAction::FileHistory, "File history"),
+    KeyHint::of(KeyAction::Filter, "Filter files"),
+    KeyHint::of(KeyAction::Escape, "Clear filter"),
+    KeyHint::of(KeyAction::Commit, "Commit"),
+    KeyHint::of(KeyAction::UpdateWc, "Update"),
+    KeyHint::of(KeyAction::SwitchBranch, "Switch branch"),
+    KeyHint::raw("Tab / Shift+Tab", "Cycle pane focus"),
+];
+
+const STATUS_COMMIT_HINTS: &[KeyHint] = &[
+    KeyHint::of(KeyAction::CommitConfirm, "Commit"),
+    KeyHint::raw("Tab", "Recent commit messages"),
+    KeyHint::of(KeyAction::Escape, "Back to files"),
+    KeyHint::raw("typing", "Edit the commit message"),
+    KeyHint::raw("←/→", "Move cursor"),
+    KeyHint::raw("Home / End", "Line start / end"),
+    KeyHint::raw("Backspace", "Delete char"),
+];
+
+const COMMIT_HISTORY_HINTS: &[KeyHint] = &[
+    KeyHint::raw("↑ / ↓ / Tab", "Move selection"),
+    KeyHint::raw("Enter", "Fill message"),
+    KeyHint::raw("Esc", "Close picker"),
+];
+
+const LOG_LIST_HINTS: &[KeyHint] = &[
+    KeyHint::raw("j / k", "Move selection"),
+    KeyHint::raw("g / G", "First / last revision"),
+    KeyHint::raw("PgUp / PgDn", "Page up / down"),
+    KeyHint::of(KeyAction::OpenRevisionDiff, "Diff of revision"),
+    KeyHint::of(KeyAction::ToggleMark, "Mark / unmark"),
+    KeyHint::of(KeyAction::ViewCommitInfo, "Commit info"),
+    KeyHint::of(KeyAction::OpenChangedPaths, "Changed paths"),
+    KeyHint::of(KeyAction::UpdateToRevision, "Update to revision"),
+    KeyHint::of(KeyAction::Filter, "Search commits"),
+    KeyHint::raw("Tab / Shift+Tab", "Cycle pane focus"),
+    KeyHint::of(KeyAction::Escape, "Clear filter / back"),
+];
+
+const LOG_DETAIL_HINTS: &[KeyHint] = &[
+    KeyHint::raw("j / k", "Scroll details"),
+    KeyHint::raw("PgUp / PgDn", "Page details"),
+    KeyHint::raw("g / G", "Top / bottom"),
+    KeyHint::raw("Tab / Shift+Tab", "Back to list"),
+    KeyHint::of(KeyAction::OpenRevisionDiff, "Diff of revision"),
+    KeyHint::of(KeyAction::ToggleMark, "Mark / unmark"),
+    KeyHint::of(KeyAction::ViewCommitInfo, "Commit info"),
+    KeyHint::of(KeyAction::OpenChangedPaths, "Changed paths"),
+    KeyHint::of(KeyAction::UpdateToRevision, "Update to revision"),
+    KeyHint::of(KeyAction::Filter, "Search commits"),
+    KeyHint::of(KeyAction::Escape, "Clear filter / back"),
+];
+
+const PATCHES_HINTS: &[KeyHint] = &[
+    KeyHint::raw("j / k", "Move selection"),
+    KeyHint::raw("g / G", "First / last"),
+    KeyHint::raw("PgUp / PgDn", "Page up / down"),
+    KeyHint::raw("Enter / p", "Preview patch"),
+    KeyHint::of(KeyAction::ApplyPatch, "Apply patch"),
+    KeyHint::of(KeyAction::DeletePatch, "Delete patch"),
+    KeyHint::of(KeyAction::Escape, "Back to status"),
+];
+
+const IGNORE_HINTS: &[KeyHint] = &[
+    KeyHint::of(KeyAction::IgnoreSave, "Save .svnignore"),
+    KeyHint::raw("F5", "Reload from disk"),
+    KeyHint::of(KeyAction::Escape, "Back to status"),
+    KeyHint::raw("typing", "Edit .svnignore"),
+];
+
+const REPO_TREE_HINTS: &[KeyHint] = &[
+    KeyHint::raw("j / k", "Move selection"),
+    KeyHint::raw("g / G", "First / last"),
+    KeyHint::raw("PgUp / PgDn", "Page up / down"),
+    KeyHint::of(KeyAction::MoveLeft, "Collapse directory"),
+    KeyHint::raw("l / Enter", "Expand / preview"),
+    KeyHint::of(KeyAction::FileHistory, "Recent revisions"),
+    KeyHint::raw("Tab / Shift+Tab", "Focus preview"),
+    KeyHint::of(KeyAction::Escape, "Back to status"),
+];
+
+const REPO_PREVIEW_HINTS: &[KeyHint] = &[
+    KeyHint::raw("j / k", "Scroll preview"),
+    KeyHint::raw("PgUp / PgDn", "Page preview"),
+    KeyHint::raw("g / G", "Top / bottom"),
+    KeyHint::raw("h / l", "Scroll horizontally"),
+    KeyHint::raw("Tab / Shift+Tab", "Back to tree"),
+    KeyHint::raw("Enter", "Expand / preview"),
+    KeyHint::of(KeyAction::FileHistory, "Recent revisions"),
+    KeyHint::of(KeyAction::Escape, "Back to status"),
+];
+
+const POPUP_DIFF_HINTS: &[KeyHint] = &[
+    KeyHint::raw("j / k", "Scroll"),
+    KeyHint::raw("PgUp / PgDn", "Page"),
+    KeyHint::raw("g / G", "Top / bottom"),
+    KeyHint::raw("h / l", "Scroll horizontally"),
+    KeyHint::of(KeyAction::Filter, "Search text"),
+    KeyHint::raw("n / N", "Next / previous match"),
+    KeyHint::raw("[ / ]", "Previous / next file"),
+    KeyHint::of(KeyAction::ToggleWhitespace, "Whitespace only"),
+    KeyHint::of(KeyAction::ShowFile, "Whole file"),
+    KeyHint::of(KeyAction::Refresh, "Reload"),
+    KeyHint::raw("Esc / q", "Close / clear search"),
+];
+
+const POPUP_BLAME_HINTS: &[KeyHint] = &[
+    KeyHint::raw("j / k", "Move cursor"),
+    KeyHint::raw("PgUp / PgDn", "Page"),
+    KeyHint::raw("g / G", "First / last line"),
+    KeyHint::raw("h / l", "Scroll horizontally"),
+    KeyHint::of(KeyAction::Filter, "Search text"),
+    KeyHint::raw("n / N", "Next / previous match"),
+    KeyHint::raw("Enter", "Diff of line's revision"),
+    KeyHint::of(KeyAction::Help, "Full help"),
+    KeyHint::raw("Esc / q", "Close / clear search"),
+];
+
+const POPUP_FILE_LOG_HINTS: &[KeyHint] = &[
+    KeyHint::raw("j / k", "Move selection"),
+    KeyHint::raw("PgUp / PgDn", "Page"),
+    KeyHint::raw("g / G", "First / last"),
+    KeyHint::of(KeyAction::OpenRevisionDiff, "Diff of revision"),
+    KeyHint::of(KeyAction::Blame, "Blame file"),
+    KeyHint::of(KeyAction::ToggleStopOnCopy, "Stop at copy"),
+    KeyHint::raw("Ctrl+d / Ctrl+u", "Scroll message"),
+    KeyHint::of(KeyAction::Help, "Full help"),
+    KeyHint::raw("Esc / q", "Close"),
+];
+
+const POPUP_FILE_FINDER_HINTS: &[KeyHint] = &[
+    KeyHint::raw("typing", "Filter files"),
+    KeyHint::raw("↑ / ↓", "Move selection"),
+    KeyHint::raw("PgUp / PgDn", "Page"),
+    KeyHint::raw("Enter", "Open file history"),
+    KeyHint::of(KeyAction::BlameFileFinder, "Blame file"),
+    KeyHint::raw("Backspace", "Delete char"),
+    KeyHint::of(KeyAction::Escape, "Cancel"),
+];
+
+const POPUP_CONFIRM_HINTS: &[KeyHint] = &[
+    KeyHint::of(KeyAction::Confirm, "Confirm"),
+    KeyHint::of(KeyAction::Deny, "Deny"),
+    KeyHint::raw("j / k", "Scroll message"),
+    KeyHint::raw("PgUp / PgDn", "Page message"),
+    KeyHint::raw("g / G", "Top / bottom"),
+    KeyHint::of(KeyAction::Escape, "Cancel"),
+];
+
+const POPUP_MESSAGE_HINTS: &[KeyHint] = &[
+    KeyHint::raw("j / k", "Scroll"),
+    KeyHint::raw("PgUp / PgDn", "Page"),
+    KeyHint::raw("g / G", "Top / bottom"),
+    KeyHint::raw("other key", "Close"),
+];
+
+const POPUP_OUTPUT_HINTS: &[KeyHint] = &[
+    KeyHint::raw("j / k", "Scroll"),
+    KeyHint::raw("PgUp / PgDn", "Page"),
+    KeyHint::raw("g / G", "Top / bottom"),
+    KeyHint::raw("Esc / q / Enter", "Close"),
+];
+
+const POPUP_SWITCH_HINTS: &[KeyHint] = &[
+    KeyHint::raw("typing", "Edit switch target"),
+    KeyHint::raw("↑ / ↓", "Pick target"),
+    KeyHint::raw("Enter", "Switch to target"),
+    KeyHint::raw("Backspace", "Delete char"),
+    KeyHint::of(KeyAction::Escape, "Cancel"),
+];
+
+const POPUP_LOG_SEARCH_HINTS: &[KeyHint] = &[
+    KeyHint::raw("typing", "Filter loaded commits"),
+    KeyHint::raw("Enter", "Search all history"),
+    KeyHint::raw("Backspace", "Delete char"),
+    KeyHint::of(KeyAction::Escape, "Cancel / restore"),
+];
+
+const POPUP_STATUS_FILTER_HINTS: &[KeyHint] = &[
+    KeyHint::raw("typing", "Filter status files"),
+    KeyHint::raw("Enter", "Keep filter"),
+    KeyHint::raw("Backspace", "Delete char"),
+    KeyHint::of(KeyAction::Escape, "Cancel / restore"),
+];
+
+const POPUP_HELP_HINTS: &[KeyHint] = &[
+    KeyHint::raw("j / k", "Scroll"),
+    KeyHint::raw("PgUp / PgDn", "Page"),
+    KeyHint::raw("q / Esc / ?", "Close"),
+];
+
+const POPUP_CHANGED_PATHS_HINTS: &[KeyHint] = &[
+    KeyHint::raw("j / k", "Move selection"),
+    KeyHint::raw("PgUp / PgDn", "Page"),
+    KeyHint::raw("g / G", "First / last"),
+    KeyHint::raw("Enter", "Diff of that file"),
+    KeyHint::raw("Esc / q", "Close"),
+];
+
+/// Whether `?` actually opens the full help popup in `ctx`. Only those
+/// contexts may advertise it in the panel footer.
+pub fn context_supports_help(ctx: HintContext) -> bool {
+    matches!(
+        ctx,
+        HintContext::StatusTree
+            | HintContext::StatusDiff
+            | HintContext::LogList
+            | HintContext::LogDetail
+            | HintContext::Patches
+            | HintContext::RepoTree
+            | HintContext::RepoPreview
+            | HintContext::PopupBlame
+            | HintContext::PopupFileLog
+    )
+}
+
+/// Hints for `ctx`, with a trailing `Global` group for contexts where
+/// app-level shortcuts are reachable (text inputs and modal popups swallow
+/// or reinterpret most app-level keys, so those contexts only list their own).
+pub fn context_hint_groups(ctx: HintContext) -> Vec<HintGroup> {
+    let (hints, with_global) = match ctx {
+        HintContext::StatusTree => (STATUS_TREE_HINTS, true),
+        HintContext::StatusDiff => (STATUS_DIFF_HINTS, true),
+        HintContext::StatusCommit => (STATUS_COMMIT_HINTS, false),
+        HintContext::CommitHistory => (COMMIT_HISTORY_HINTS, false),
+        HintContext::LogList => (LOG_LIST_HINTS, true),
+        HintContext::LogDetail => (LOG_DETAIL_HINTS, true),
+        HintContext::Patches => (PATCHES_HINTS, true),
+        HintContext::IgnoreEditor => (IGNORE_HINTS, false),
+        HintContext::RepoTree => (REPO_TREE_HINTS, true),
+        HintContext::RepoPreview => (REPO_PREVIEW_HINTS, true),
+        HintContext::PopupDiff => (POPUP_DIFF_HINTS, false),
+        HintContext::PopupBlame => (POPUP_BLAME_HINTS, false),
+        HintContext::PopupFileLog => (POPUP_FILE_LOG_HINTS, false),
+        HintContext::PopupFileFinder => (POPUP_FILE_FINDER_HINTS, false),
+        HintContext::PopupConfirm => (POPUP_CONFIRM_HINTS, false),
+        HintContext::PopupMessage => (POPUP_MESSAGE_HINTS, false),
+        HintContext::PopupOutput => (POPUP_OUTPUT_HINTS, false),
+        HintContext::PopupSwitch => (POPUP_SWITCH_HINTS, false),
+        HintContext::PopupLogSearch => (POPUP_LOG_SEARCH_HINTS, false),
+        HintContext::PopupStatusFilter => (POPUP_STATUS_FILTER_HINTS, false),
+        HintContext::PopupHelp => (POPUP_HELP_HINTS, false),
+        HintContext::PopupChangedPaths => (POPUP_CHANGED_PATHS_HINTS, false),
+    };
+    let mut groups = vec![HintGroup {
+        title: context_title(ctx),
+        hints,
+    }];
+    if with_global {
+        groups.push(HintGroup {
+            title: "Global",
+            hints: GLOBAL_HINTS,
+        });
+    }
+    groups
 }
 
 /// A titled section of the help popup: the bindings of one context
@@ -253,6 +719,10 @@ pub fn all_binding_groups() -> Vec<KeyGroup> {
                 ),
                 KeyBinding::new("F5 / R", "Refresh status / log / patch list"),
                 KeyBinding::new("i", "Show repository / working-copy info (svn info)"),
+                KeyBinding::new(
+                    "Ctrl+h",
+                    "Show the shortcuts available in the current context (which-key panel)",
+                ),
                 KeyBinding::new("?", "Show this help"),
                 KeyBinding::new(
                     "q / Ctrl+C",
@@ -540,6 +1010,15 @@ mod tests {
         // 'p' must not clash with the finder (Ctrl+p) or the save key
         assert!(!key_match(&ctrl_p, KeyAction::PreviewPatch));
         assert!(!key_match(&ctrl_p, KeyAction::SavePatch));
+        // Ctrl+h toggles the which-key panel; plain 'h' stays MoveLeft
+        let ctrl_h = KeyEvent::new(KeyCode::Char('h'), KeyModifiers::CONTROL);
+        assert!(key_match(&ctrl_h, KeyAction::ToggleWhichKey));
+        assert!(!key_match(
+            &key(KeyCode::Char('h')),
+            KeyAction::ToggleWhichKey
+        ));
+        assert!(!key_match(&ctrl_h, KeyAction::MoveLeft));
+        assert!(!key_match(&ctrl_h, KeyAction::Help));
     }
 
     #[test]
@@ -589,6 +1068,7 @@ mod tests {
         assert!(has("Ctrl+b", "blame"));
         assert!(has("y / n", "Confirm popup"));
         assert!(has("[ / ]", "previous / next file"));
+        assert!(has("Ctrl+h", "shortcuts"));
     }
 
     #[test]
@@ -643,6 +1123,121 @@ mod tests {
             for b in &g.bindings {
                 assert!(!b.keys.is_empty());
                 assert!(!b.description.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn action_labels_cover_every_action() {
+        // Runtime exercise of action_label (the const tables alone don't
+        // count as coverage) plus a compile-time reminder to add new
+        // actions here when the enum grows.
+        let actions = [
+            KeyAction::MoveUp,
+            KeyAction::MoveDown,
+            KeyAction::MoveLeft,
+            KeyAction::MoveRight,
+            KeyAction::PageUp,
+            KeyAction::PageDown,
+            KeyAction::Home,
+            KeyAction::End,
+            KeyAction::Enter,
+            KeyAction::Escape,
+            KeyAction::Quit,
+            KeyAction::ToggleStage,
+            KeyAction::StageAll,
+            KeyAction::UnstageAll,
+            KeyAction::AddFiles,
+            KeyAction::RevertFiles,
+            KeyAction::ShowConflictDetails,
+            KeyAction::CancelOperation,
+            KeyAction::Commit,
+            KeyAction::UpdateWc,
+            KeyAction::CleanupWc,
+            KeyAction::DiffFull,
+            KeyAction::Blame,
+            KeyAction::Filter,
+            KeyAction::ToggleFlatView,
+            KeyAction::SwitchBranch,
+            KeyAction::Refresh,
+            KeyAction::SwitchTabStatus,
+            KeyAction::SwitchTabLog,
+            KeyAction::SwitchTabPatches,
+            KeyAction::SwitchTabIgnore,
+            KeyAction::SwitchTabRepo,
+            KeyAction::Help,
+            KeyAction::RepoInfo,
+            KeyAction::Confirm,
+            KeyAction::Deny,
+            KeyAction::ClosePopup,
+            KeyAction::FocusNext,
+            KeyAction::FocusPrev,
+            KeyAction::CommitConfirm,
+            KeyAction::OpenRevisionDiff,
+            KeyAction::UpdateToRevision,
+            KeyAction::FileHistory,
+            KeyAction::OpenFileFinder,
+            KeyAction::ToggleMark,
+            KeyAction::ViewCommitInfo,
+            KeyAction::OpenChangedPaths,
+            KeyAction::ToggleStopOnCopy,
+            KeyAction::BlameFileFinder,
+            KeyAction::IgnoreSave,
+            KeyAction::SavePatch,
+            KeyAction::PreviewPatch,
+            KeyAction::ApplyPatch,
+            KeyAction::DeletePatch,
+            KeyAction::DetailScrollDown,
+            KeyAction::DetailScrollUp,
+            KeyAction::NextDiffFile,
+            KeyAction::PrevDiffFile,
+            KeyAction::ToggleWhitespace,
+            KeyAction::ShowFile,
+            KeyAction::ToggleWhichKey,
+        ];
+        for action in actions {
+            let label = action_label(action);
+            assert!(!label.is_empty(), "{action:?}");
+            assert!(!label.contains('\n'), "{action:?}");
+        }
+        assert_eq!(action_label(KeyAction::Confirm), "y / Y");
+        assert_eq!(action_label(KeyAction::Deny), "n / N");
+        assert_eq!(action_label(KeyAction::ToggleWhichKey), "Ctrl+h");
+
+        // every context exposes at least one hint, and every hint table
+        // resolves to actual labels/descriptions
+        let contexts = [
+            HintContext::StatusTree,
+            HintContext::StatusDiff,
+            HintContext::StatusCommit,
+            HintContext::CommitHistory,
+            HintContext::LogList,
+            HintContext::LogDetail,
+            HintContext::Patches,
+            HintContext::IgnoreEditor,
+            HintContext::RepoTree,
+            HintContext::RepoPreview,
+            HintContext::PopupDiff,
+            HintContext::PopupBlame,
+            HintContext::PopupFileLog,
+            HintContext::PopupFileFinder,
+            HintContext::PopupConfirm,
+            HintContext::PopupMessage,
+            HintContext::PopupOutput,
+            HintContext::PopupSwitch,
+            HintContext::PopupLogSearch,
+            HintContext::PopupStatusFilter,
+            HintContext::PopupHelp,
+            HintContext::PopupChangedPaths,
+        ];
+        for ctx in contexts {
+            let groups = context_hint_groups(ctx);
+            assert!(!groups.is_empty(), "{ctx:?}");
+            for g in groups {
+                for h in g.hints {
+                    assert!(!h.keys.is_empty(), "{ctx:?}");
+                    assert!(!h.short.is_empty(), "{ctx:?}");
+                }
             }
         }
     }

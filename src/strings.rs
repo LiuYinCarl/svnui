@@ -14,6 +14,7 @@ pub struct Title {
     pub log_search: &'static str,
     pub status_filter: &'static str,
     pub switch: &'static str,
+    pub which_key: &'static str,
 }
 
 pub const TITLE: Title = Title {
@@ -30,6 +31,7 @@ pub const TITLE: Title = Title {
     log_search: "Search commits",
     status_filter: "Filter status files",
     switch: "Switch working copy",
+    which_key: "Which-key",
 };
 
 pub struct Msg {
@@ -68,6 +70,12 @@ pub struct Msg {
     pub svnignore_hidden: &'static str,
     /// Diff view: the whitespace-only filter matched nothing
     pub no_ws_changes: &'static str,
+    /// Which-key panel footer: close the panel
+    pub which_key_close: &'static str,
+    /// Which-key panel footer: open the full help (only where `?` works)
+    pub which_key_help: &'static str,
+    /// Which-key panel footer prefix when some hints did not fit
+    pub which_key_more: &'static str,
 }
 
 pub const MSG: Msg = Msg {
@@ -100,4 +108,7 @@ pub const MSG: Msg = Msg {
     delete_patch_confirm: "Delete this patch file?",
     svnignore_hidden: "hidden by .svnignore",
     no_ws_changes: "No whitespace-only changes in this diff",
+    which_key_close: "Ctrl+h close",
+    which_key_help: "? help",
+    which_key_more: "… more",
 };

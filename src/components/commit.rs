@@ -116,6 +116,12 @@ impl CommitComponent {
         self.rebuild_history();
     }
 
+    /// Whether the recent-messages picker is currently open (it is a
+    /// modal sub-state of the commit input).
+    pub fn history_picker_open(&self) -> bool {
+        self.history_open
+    }
+
     /// Tell the picker which author is the current user. `None` (the
     /// author could not be determined) leaves every row unmarked, i.e.
     /// the picker degrades to the plain newest-messages list.

@@ -17,6 +17,7 @@ pub mod status_flat;
 pub mod status_tree;
 pub mod text_search;
 pub mod text_view;
+pub mod which_key;
 
 use crate::queue::Queue;
 use crate::ui::style::Theme;

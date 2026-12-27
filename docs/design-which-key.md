@@ -1,6 +1,6 @@
 # Which-key 快捷键提示面板 设计调研
 
-> 状态：设计稿（已按确认意见收敛，尚未实现）
+> 状态：已实现（§0 决策全部落地；实现与本文档的差异已合并到 §4.2/§5/§10）
 >
 > 涉及模块：`src/keys.rs`、`src/app.rs`、新增 `src/components/which_key.rs`、`src/popups/mod.rs`、`src/strings.rs`、README/帮助文案
 >
@@ -129,18 +129,19 @@ crossterm 0.29 的 Unix 解析（`crossterm/src/event/sys/unix/parse.rs`）：
 
 | 上下文 | 触发条件 | 内容要点 |
 | --- | --- | --- |
-| `Global` | 所有上下文追加（或面板底部一行） | `1-5` 标签页、`?` 帮助、`i` info、`C` cleanup、`Ctrl+p` finder、`P` patch、`F5/R` 刷新、`q` 退出、`Ctrl+h` 面板 |
+| `Global`（尾部 `HintGroup`） | 仅 7 个标签页上下文追加并与上下文条目用 `Global` 小标题分隔；文本输入（`StatusCommit`/`IgnoreEditor`）与全部弹窗不追加 | `1-5` 标签页、`?` help、`i` info、`C` cleanup、`Ctrl+p` finder、`P` patch、`F5/R` 刷新、`q` 退出 |
 | `StatusTree` | `Tab::Status` 且 `focus == Tree` | 移动、`space` 暂存、`A/U` 全选、`a` add/undo add、`r` revert、`x` conflict、`Enter/d` diff、`b` blame、`t` history、`/` filter、`f` flat、`c` commit、`u` update、`s` switch、`Tab` 焦点、`Esc` 清过滤 |
-| `StatusDiff` | `Tab::Status` 且 `focus == Diff` | Diff 查看键：`h/l` 横滚、`w` 只看空白、`f` 整文件、`[` `]` 跳文件、`/ n N` 搜索；由于实际分发会回落到文件树（`status.rs::event`），再附文件树的次要操作（`space` 等），按优先级排在前列 |
-| `StatusCommit` | `Tab::Status` 且 `focus == Commit` | `Enter` / `Ctrl+s` 提交、`Tab` 最近提交信息、`Esc` 回到文件树、`Tab/Shift+Tab` 切窗格；提示"正在输入文本，其余按键写入消息" |
+| `StatusDiff` | `Tab::Status` 且 `focus == Diff` | Diff 查看键：`h/l` 横滚、`w` 只看空白、`f` 整文件、`[` `]` 跳文件（状态页预览禁用文本搜索，故不列 `/ n N`）；由于实际分发会回落到文件树（`status.rs::event`），再附文件树的次要操作（`space`/`A`/`U`/`Esc` 等） |
+| `StatusCommit` | `Tab::Status` 且 `focus == Commit` | `Enter` / `Ctrl+s` 提交、`Tab` 最近提交信息、`Esc` 回到文件树、方向键/Home/End/Backspace 编辑；提示"正在输入文本，其余按键写入消息" |
+| `CommitHistory` | `Tab::Status` 且 `focus == Commit` 且最近消息选择器打开 | `↑/↓/Tab` 选择、`Enter` 回填消息、`Esc` 关闭选择器（模态子状态，不带 Global 组） |
 | `LogList` | `Tab::Log` 且 `LogPane::List` | `j/k/g/G`、`Enter/d` diff、`space` 标记、`v` info、`p` changed paths、`o` update-to、`/` 搜索、`Tab` 详情、`Esc` 返回状态页 |
 | `LogDetail` | `Tab::Log` 且 `LogPane::Detail` | `j/k/PgUp/PgDn` 滚动、`Tab` 回列表、`Esc`（以 `log.rs` 实际绑定为准） |
 | `Patches` | `Tab::Patches` | `Enter/p` 预览、`a` 应用、`d` 删除、`P` 新建、`F5/R` 刷新、`j/k`、`Esc` |
 | `IgnoreEditor` | `Tab::Ignore` | `Ctrl+s` 保存、`F5` 重载、`Esc` 返回；注明其余键为文本输入 |
-| `RepoTab` | `Tab::Repo`（按现有 `RepoPane` 可拆 Tree/Preview） | 展开/折叠、`t` 日志、`Tab` 预览焦点、`F5/R`、`Esc` |
-| `Popup(kind)` | 顶层 `Popup` 变体 | 复用现有 "Popups" 帮助内容的对应子集：Diff/Blame/FileLog/FileFinder → 查看器键（`/ n N`、`h/l`、`[ ]`、`w`、`f`、`Enter` 等）；Confirm → `y/n/Esc`；Search/Filter → `Enter/Esc`；Switch → `Enter/↑/↓/Esc`；Msg/Output → `j/k/Esc`；Help → `j/k/q/Esc`；ChangedPaths → 确认/取消 |
+| `RepoTree` / `RepoPreview` | `Tab::Repo` 且 `RepoPane::{Tree,Preview}` | 展开/折叠、`t` 日志、`Tab/Shift+Tab` 切预览、`F5/R`、`Esc`；预览焦点另有滚动/横滚 |
+| `Popup*`（12 个变体） | 顶层 `Popup` 变体（栈顶优先） | Diff/Blame/FileLog/FileFinder → 查看器键（`/ n N`、`h/l`、`[ ]`、`w`、`f`、`Enter` 等）；Confirm → `y/Y`、`n/N`、滚动、`Esc`；LogSearch/StatusFilter/FileFinder/Switch → 输入/`Enter`/`Esc`（Switch 的输入是直接编辑切换目标，不是过滤分支）；Msg/Output → 滚动/关闭；Help → 滚动/关闭；ChangedPaths → 选择/确认/取消 |
 
-说明：`StatusDiff` / `StatusTree` 的关系需要在实现时对照 `status.rs::event` 的回落顺序确认，避免把实际不会触发的键列出来。上下文是静态表，不按选区状态动态增删条目（D4）。
+说明：`StatusDiff` / `StatusTree` 的关系已对照 `status.rs::event` 的回落顺序确认。上下文是静态表，不按选区状态动态增删条目（D4）。面板页脚只在 `context_supports_help(ctx)` 为真的 9 个上下文（7 个标签页上下文 + Blame/FileLog）显示 `? help`，其余只显示 `Ctrl+h close`。
 
 ### 4.3 面板外观（草案）
 
@@ -196,16 +197,10 @@ impl WhichKeyState {
 - 渲染入口（同模块或 `ui`）：
 
 ```rust
-pub fn draw_which_key(
-    f: &mut Frame,
-    area: Rect,           // 整屏区域（内部自行扣除状态栏行）
-    theme: &Theme,
-    context: HintContext,
-    hints: &[HintGroup],  // 由 keys.rs 提供
-);
+pub fn draw_which_key(f: &mut Frame, area: Rect, theme: &Theme, ctx: HintContext);
 ```
 
-`HintGroup { title: &'static str, hints: Vec<KeyHint> }`；App 在 `draw` 末尾调用，不进入 `Vec<Popup>` 栈（否则会吞键）。
+`draw_which_key` 内部调用 `context_hint_groups(ctx)`（返回 `Vec<HintGroup>`，`HintGroup.title` 渲染为 Global 分隔小标题），App 传入的是已排除状态栏行的 `main` 区域，在 `draw` 末尾调用，不进入 `Vec<Popup>` 栈（否则会吞键）。列宽按自然描述宽度推导（不人为压窄描述列），超宽时优先保留列数与可读性；放不下的条目截断并在页脚显示 `… more`。
 
 ### 5.2 键位目录：扩展 `src/keys.rs`
 
@@ -215,21 +210,20 @@ pub fn draw_which_key(
 
 ```rust
 pub enum HintContext {
-    Global,
-    StatusTree, StatusDiff, StatusCommit,
-    LogList, LogDetail,
-    Patches, IgnoreEditor,
-    RepoTab, // 需要的话拆 RepoTree / RepoPreview
+    StatusTree, StatusDiff, StatusCommit, CommitHistory,
+    LogList, LogDetail, Patches, IgnoreEditor,
+    RepoTree, RepoPreview,
     PopupDiff, PopupBlame, PopupFileLog, PopupFileFinder,
-    PopupConfirm, PopupMsgOutput, PopupSwitch, PopupSearch, PopupHelp, PopupChangedPaths,
+    PopupConfirm, PopupMessage, PopupOutput, PopupSwitch,
+    PopupLogSearch, PopupStatusFilter, PopupHelp, PopupChangedPaths,
 }
 
-pub struct KeyHint {
-    pub keys: &'static str,     // 展示用，如 "space" / "A" / "Enter / d" / "Ctrl+h"
-    pub short: &'static str,    // 面板用短标签，如 "Stage / unstage"
-}
+pub struct KeyHint { pub keys: &'static str, pub short: &'static str }
+pub struct HintGroup { pub title: &'static str, pub hints: &'static [KeyHint] }
 
-pub fn context_hints(ctx: HintContext) -> &'static [KeyHint];
+pub fn context_hint_groups(ctx: HintContext) -> Vec<HintGroup>;
+pub fn context_supports_help(ctx: HintContext) -> bool;
+pub fn action_label(action: KeyAction) -> &'static str; // 穷尽 match（const fn）
 ```
 
 - **编译期防遗漏**：给 `KeyAction` 增一个穷尽 `match` 的 `pub fn action_label(action: KeyAction) -> &'static str`（或 `key_label`），新加变体不改就编译失败；`KeyHint` 可由 `(KeyAction, short)` 构造，键标签从 `action_label` 取（多键组合的展示在 label 里统一维护，如 `MoveDown => "j / ↓"`）。这样至少保证"每个动作有键名"，再配现有 `key_match` 单测；
@@ -279,9 +273,8 @@ pub fn context_hints(ctx: HintContext) -> &'static [KeyHint];
 
 ```text
 用户按 Ctrl+h ─> select_event ─> App::handle_input
-                                   ├─ which_key.hide()
-                                   ├─ ToggleWhichKey? → toggle()，return
-                                   └─ 原分发路径（弹窗/标签页/App 键）
+                                   ├─ ToggleWhichKey? → toggle()，return（仅此键不 hide）
+                                   └─ which_key.hide() → 原分发路径（弹窗/标签页/App 键）
 其他输入 ───────> App::handle_input 顶部 hide() → 原逻辑照常执行
 每轮循环末尾 App::draw：标签页 → 状态栏 → 弹窗 → (visible) which-key 覆盖层
 ```
@@ -309,7 +302,7 @@ pub fn context_hints(ctx: HintContext) -> &'static [KeyHint];
 | 场景 | 开销 |
 | --- | --- |
 | 面板隐藏 | 无任何额外唤醒/计时器；输入事件仅一次 `hide()`（bool 写）；绘制无变化 |
-| 面板可见 | 生成少量行（O(条目数)，约 10–30 条）；静态表零分配；覆盖层绘制一次 |
+| 面板可见 | 生成少量行（O(条目数)，约 10–30 条）；每次绘制有少量小分配（分组 Vec + 单元格 String），可忽略；覆盖层绘制一次 |
 | 内存 | `WhichKeyState` 一个 bool；提示表为 `&'static` 常量 |
 
 ### 6.3 与写操作/退出/弹窗的交互
@@ -356,13 +349,13 @@ pub fn context_hints(ctx: HintContext) -> &'static [KeyHint];
 | 面板底部覆盖 vs 顶部覆盖 | 底部（D6） | 与 which-key echo area 习惯一致，状态栏仍可见；会临时盖住状态页底部提交框，但用户主动按 Ctrl+h 可接受 |
 | 列优先 vs 行优先填充 | 列优先（接近 which-key），或首期行优先 | 列优先阅读顺序与 Emacs 一致；行优先实现更简单、在列数变化时序号更直观；渲染成本相同，建议列优先并在窄屏退化为单列 |
 
-## 10. 风险与开放问题
+## 10. 已决定事项（原开放问题，实现已落地）
 
-已确认的决策见 §0。实现前仅剩以下细项待定（不阻塞开工，可按推荐默认执行）：
+1. **填充顺序**：列优先（Emacs which-key 风格），窄屏退化为单列；`Global` 组用小标题分隔。
+2. **`.svnignore` 编辑器里 `Ctrl+h`**：全局拦截优先，打开面板；编辑器退格使用 Backspace。终端需要 Backspace 发送 `0x7F`（Ctrl+h 发送 `0x08`），README 中已说明；不接受该取舍时可改 `key_match` 一行换键。
+3. **弹窗上下文覆盖范围**：覆盖全部 12 个 `Popup` 变体，并额外处理提交框的最近消息选择器（`CommitHistory` 模态子状态）；页脚 `? help` 只在实际支持 `?` 的上下文显示。
 
-1. **填充顺序**：列优先（推荐）还是行优先？
-2. **`.svnignore` 编辑器里 `Ctrl+h` 改为打开面板**（失去 tui-textarea 的 Ctrl+h 退格）：是否接受？若不能接受，需要在 `IgnoreEditor` 中保留优先权（那样该上下文下 Ctrl+h 不可用）或换触发键。
-3. **弹窗上下文覆盖范围**：首期是否覆盖全部 `Popup` 变体（文档 §4.2 已列草案），还是只覆盖 Confirm/搜索/查看器这几类高频弹窗？
+已知限制：终端/系统若把 Backspace 配置为发送 `0x08`，会在文本输入中显示面板；Windows 下 `Ctrl+h` 的终端事件解析未在真实终端手工冒烟（实现依赖 crossterm 事件模型）。
 
 ## 11. 参考
 
