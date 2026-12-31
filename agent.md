@@ -63,7 +63,8 @@ src/
 │   ├── commit.rs     提交信息输入栏（tui-textarea-2，Tab 回填最近提交信息：
 │   │                 自己的提交优先、他人置灰，行首固定 10 列显示作者，回填只插消息；
 │   │                 设计见 docs/design-commit-history-picker.md）
-│   ├── log.rs        日志标签页（修订列表滚动分页 + 详情 + 关键字筛选 + 多选合并 diff）
+│   ├── log.rs        日志标签页（修订列表滚动分页 + 详情 + 关键字筛选 + 多选合并 diff；
+│   │                 m 只显示当前用户：最近 200 修订内筛选 + 后台每批 20 条自己的提交预取）
 │   ├── log_search.rs 提交搜索弹窗（输入时实时筛选，回车 svn log --search 全历史搜索）
 │   ├── status_filter.rs 状态文件过滤弹窗（输入时实时筛选，回车保留，Esc 还原；Esc 在状态页清除筛选）
 │   ├── file_log.rs   文件/目录历史弹窗（svn log -v -- path；c 切换 --stop-on-copy）
@@ -201,6 +202,9 @@ cargo fmt --all --check     # 格式门禁
   目录目标；单独暂存这类子文件走 `svn add --parents`（`Svn::add`），由 svn 补上缺失的父
   目录，提交时 `expand_commit_paths()` 再把 A 祖先拉进目标列表。
 - `svn log`：必须显式传范围 `-r HEAD:0 -l N`（`HEAD:1` 在 r0 空仓库上报 E160006）。
+  `m` 的“我的提交”没有服务端作者过滤：初次扫描最近 200 个修订后在本地按 author 精确过滤，
+  后台翻旧页时按 200 修订一块扫描直到凑够 20 条匹配或到历史起点（`LogPage.next_before` 是排他游标，
+  按 `next_before - 1:0` 继续，不能在过滤后的最老修订上继续翻页，否则会跳过其他人的修订区间）。
   消息体严格按 header 的 `line_count` 行数消费——消息内含恰好 72 连字符或形似
   `r99 | ... | ...` 的假 header 行都不会截断条目或产生幻影 revision；author 含
   ` | ` 时 header 从两侧向中间解析（rev 左取、line_count/date 右取）。

@@ -78,6 +78,8 @@ pub enum KeyAction {
     ViewCommitInfo,
     /// Log tab: pick one changed path from the selected revision (`p`)
     OpenChangedPaths,
+    /// Log tab: toggle the current user's commits (`m`)
+    ToggleMyCommits,
     /// File history popup: toggle `--stop-on-copy` (`c`)
     ToggleStopOnCopy,
     BlameFileFinder,
@@ -183,6 +185,7 @@ pub fn key_match(ev: &KeyEvent, action: KeyAction) -> bool {
         KeyAction::ToggleMark => is_key(ev, KeyCode::Char(' ')),
         KeyAction::ViewCommitInfo => is_key(ev, KeyCode::Char('v')),
         KeyAction::OpenChangedPaths => is_key(ev, KeyCode::Char('p')),
+        KeyAction::ToggleMyCommits => is_key(ev, KeyCode::Char('m')),
         KeyAction::ToggleStopOnCopy => is_key(ev, KeyCode::Char('c')),
         // In the file finder a bare 'b' is query text, so blame uses Ctrl+b
         KeyAction::BlameFileFinder => {
@@ -402,6 +405,7 @@ pub const fn action_label(action: KeyAction) -> &'static str {
         KeyAction::ToggleMark => "space",
         KeyAction::ViewCommitInfo => "v",
         KeyAction::OpenChangedPaths => "p",
+        KeyAction::ToggleMyCommits => "m",
         KeyAction::ToggleStopOnCopy => "c",
         KeyAction::BlameFileFinder => "Ctrl+b",
         KeyAction::IgnoreSave => "Ctrl+s",
@@ -597,6 +601,7 @@ const LOG_LIST_HINTS: &[KeyHint] = &[
     KeyHint::of(KeyAction::ViewCommitInfo, "Commit info").when(HintWhen::Selection),
     KeyHint::of(KeyAction::OpenChangedPaths, "Changed paths").when(HintWhen::Selection),
     KeyHint::of(KeyAction::UpdateToRevision, "Update to revision").when(HintWhen::Selection),
+    KeyHint::of(KeyAction::ToggleMyCommits, "My commits"),
     KeyHint::of(KeyAction::Filter, "Search commits"),
     KeyHint::raw("Tab / Shift+Tab", "Cycle pane focus"),
     KeyHint::of(KeyAction::Escape, "Clear filter / back"),
@@ -612,6 +617,7 @@ const LOG_DETAIL_HINTS: &[KeyHint] = &[
     KeyHint::of(KeyAction::ViewCommitInfo, "Commit info").when(HintWhen::Selection),
     KeyHint::of(KeyAction::OpenChangedPaths, "Changed paths").when(HintWhen::Selection),
     KeyHint::of(KeyAction::UpdateToRevision, "Update to revision").when(HintWhen::Selection),
+    KeyHint::of(KeyAction::ToggleMyCommits, "My commits"),
     KeyHint::of(KeyAction::Filter, "Search commits"),
     KeyHint::of(KeyAction::Escape, "Clear filter / back"),
 ];
@@ -919,8 +925,15 @@ pub fn all_binding_groups() -> Vec<KeyGroup> {
                 ),
                 KeyBinding::new("o", "Update working copy to selected revision"),
                 KeyBinding::new("/", "Filter loaded commits / search all history"),
+                KeyBinding::new(
+                    "m",
+                    "Show my commits (latest 200; older 20 prefetch in the background)",
+                ),
                 KeyBinding::new("Tab", "Focus the details pane (j/k scroll it)"),
-                KeyBinding::new("Esc", "Clear filter/search, else back to the status tab"),
+                KeyBinding::new(
+                    "Esc",
+                    "Clear filter, exit mine/search, else back to the status tab",
+                ),
             ],
         },
         KeyGroup {
@@ -1117,6 +1130,14 @@ mod tests {
         assert!(key_match(
             &key(KeyCode::Char('v')),
             KeyAction::ViewCommitInfo
+        ));
+        assert!(key_match(
+            &key(KeyCode::Char('m')),
+            KeyAction::ToggleMyCommits
+        ));
+        assert!(!key_match(
+            &key(KeyCode::Char('M')),
+            KeyAction::ToggleMyCommits
         ));
         // 'v' must not clash with other log-tab actions
         assert!(!key_match(&key(KeyCode::Char('v')), KeyAction::Blame));

@@ -294,6 +294,10 @@ pub struct App {
     /// requests issued before this search must not clear its results when
     /// they finish late.
     search_request_id: Option<u64>,
+    /// Request id of the in-flight initial "my commits" scan
+    mine_request_id: Option<u64>,
+    /// Request id of the in-flight background older-own-commits prefetch
+    mine_append_id: Option<u64>,
     /// Working-copy mutations currently queued/running. `q` is refused
     /// while this is non-zero so an in-flight commit/update is not killed
     /// by process exit mid-transaction.
@@ -361,6 +365,8 @@ impl App {
             last_log_id: 0,
             pending_file: None,
             search_request_id: None,
+            mine_request_id: None,
+            mine_append_id: None,
             pending_mutations: 0,
             pending_adds: std::collections::VecDeque::new(),
             pending_removes: std::collections::VecDeque::new(),
@@ -846,8 +852,11 @@ impl App {
                     self.pending += 1;
                 }
                 if flags.contains(NeedsUpdate::LOG) {
-                    self.svn.log(HISTORY_SCAN_LEN);
-                    self.pending += 1;
+                    if let Some(author) = self.log.my_author().map(str::to_owned) {
+                        self.start_mine_log(author);
+                    } else {
+                        self.request_plain_log(HISTORY_SCAN_LEN);
+                    }
                 }
             }
             InternalEvent::ShowInfoMsg(msg) => self.show_info(msg),
@@ -881,8 +890,7 @@ impl App {
                         // the entries are non-contiguous search results;
                         // reload the plain log so pagination cannot append
                         // pages onto a gapped, fake full history
-                        self.svn.log(HISTORY_SCAN_LEN);
-                        self.pending += 1;
+                        self.request_plain_log(HISTORY_SCAN_LEN);
                     }
                 }
             }
@@ -894,16 +902,32 @@ impl App {
             InternalEvent::StatusFilterInput(text) => {
                 self.status.tree.set_filter(text);
             }
+            InternalEvent::ToggleMyCommits => {
+                if self.log.my_author().is_some() {
+                    self.request_plain_log(HISTORY_SCAN_LEN);
+                } else if let Some(author) = self.me.clone() {
+                    self.start_mine_log(author);
+                } else {
+                    self.show_info(MSG.unknown_author.to_string());
+                }
+            }
             InternalEvent::SearchLog(pattern) => {
+                // a full-history search replaces the mine view and its
+                // in-flight initial/prefetch requests
+                self.cancel_mine_log();
                 self.log.set_search_active(pattern.clone());
                 self.search_request_id = Some(self.svn.log_search(&pattern));
                 self.pending += 1;
             }
             InternalEvent::LogLoadMore => {
-                let oldest = self.log.entries.last().map(|e| e.revision).unwrap_or(1);
-                if oldest > 1 {
-                    self.svn.log_more(oldest, 50);
-                    self.pending += 1;
+                if self.log.my_author().is_some() {
+                    self.request_mine_prefetch();
+                } else {
+                    let oldest = self.log.entries.last().map(|e| e.revision).unwrap_or(1);
+                    if oldest > 1 {
+                        self.svn.log_more(oldest, 50);
+                        self.pending += 1;
+                    }
                 }
             }
             InternalEvent::FileLogLoadMore {
@@ -1358,6 +1382,50 @@ impl App {
         }
     }
 
+    /// Drop any in-flight "my commits" requests and leave that view.
+    fn cancel_mine_log(&mut self) {
+        self.mine_request_id = None;
+        self.mine_append_id = None;
+        self.log.clear_mine();
+    }
+
+    /// Issue a plain `svn log` reload, superseding any mine/search mode.
+    fn request_plain_log(&mut self, limit: usize) {
+        self.cancel_mine_log();
+        self.svn.log(limit);
+        self.pending += 1;
+    }
+
+    /// Start (or restart) the latest-N my-commits scan for `author`.
+    fn start_mine_log(&mut self, author: String) {
+        self.cancel_mine_log();
+        // a stale full-history result would mismatch the cleared search
+        // pattern anyway; forget its request id as well
+        self.search_request_id = None;
+        self.log.begin_mine(author.clone());
+        let id = self
+            .svn
+            .log_mine_recent(&author, crate::components::log::MY_LOG_RECENT);
+        self.mine_request_id = Some(id);
+        self.pending += 1;
+    }
+
+    /// Start the next background batch of older own commits, if the
+    /// component has a cursor and no request/buffer already pending.
+    fn request_mine_prefetch(&mut self) {
+        if self.mine_append_id.is_some() {
+            return;
+        }
+        let Some((author, before_rev)) = self.log.begin_mine_prefetch() else {
+            return;
+        };
+        let id = self
+            .svn
+            .log_mine_more(&author, before_rev, crate::components::log::MY_LOG_PAGE);
+        self.mine_append_id = Some(id);
+        self.pending += 1;
+    }
+
     // ----- async results -----
 
     pub fn handle_async(&mut self, notif: AsyncSvnNotification) {
@@ -1571,6 +1639,20 @@ impl App {
                     }
                     self.search_request_id = None;
                 }
+                // Same rule for "my commits": an older plain log must not
+                // overwrite the pending/loaded filtered view; a newer one
+                // (branch switch, refresh, full reload) supersedes it.
+                if let Some(mine_id) = self.mine_request_id {
+                    if id < mine_id {
+                        return;
+                    }
+                    self.mine_request_id = None;
+                    self.mine_append_id = None;
+                    self.log.clear_mine();
+                } else if self.log.my_author().is_some() {
+                    self.mine_append_id = None;
+                    self.log.clear_mine();
+                }
                 self.last_log_id = id;
                 match result {
                     Ok(entries) => {
@@ -1601,6 +1683,47 @@ impl App {
                     }
                 }
             }
+            AsyncSvnNotification::LogMine { id, result } => {
+                if self.mine_request_id != Some(id) {
+                    return;
+                }
+                self.mine_request_id = None;
+                // marks this request as the newest applied whole-list
+                // title page so older plain log responses are dropped
+                self.last_log_id = id;
+                match result {
+                    Ok(page) => {
+                        self.log.update_mine(page);
+                        // prefetch the next 20 own commits right away in the
+                        // background; they stay hidden until the bottom
+                        self.request_mine_prefetch();
+                    }
+                    Err(e) => {
+                        self.log.fail_mine_load();
+                        self.show_error(format!("svn log: {e}"));
+                    }
+                }
+            }
+            AsyncSvnNotification::LogMineAppend { id, result } => {
+                if self.mine_append_id != Some(id) {
+                    return;
+                }
+                self.mine_append_id = None;
+                if self.log.my_author().is_none() {
+                    return;
+                }
+                match result {
+                    Ok(page) => self.log.update_mine_prefetch(page),
+                    Err(e) => {
+                        if e.contains("E195012") {
+                            self.log.mark_mine_exhausted();
+                        } else {
+                            self.log.fail_mine_prefetch();
+                            self.show_error(format!("svn log: {e}"));
+                        }
+                    }
+                }
+            }
             AsyncSvnNotification::LogSearch { pattern, result } => {
                 // one thread per op: results can arrive out of order, and
                 // a full-history search is usually slower than a plain
@@ -1623,11 +1746,14 @@ impl App {
             }
             AsyncSvnNotification::LogAppend { before_rev, result } => {
                 // apply only if the list is still exactly where the request
-                // was issued from; a search/refresh in between makes this
-                // stale (appending old pages into search results corrupts
-                // the list — they pass `visible_indices` unfiltered)
+                // was issued from; a search/mine/refresh in between makes
+                // this stale (appending old pages into filtered results
+                // corrupts the list — they pass `visible_indices` unfiltered)
                 let tail = self.log.entries.last().map(|e| e.revision);
-                if self.log.search_pattern().is_some() || tail != Some(before_rev) {
+                if self.log.search_pattern().is_some()
+                    || self.log.my_author().is_some()
+                    || tail != Some(before_rev)
+                {
                     // dropping the result must still release the pagination
                     // guard, otherwise `loading_more` stays true and paging
                     // is wedged once the search is cleared
@@ -1889,6 +2015,7 @@ impl App {
                     // (status-bar label), status, and the log even when the
                     // log tab is not visible — it would otherwise show the
                     // previous branch's revisions when opened
+                    self.cancel_mine_log();
                     self.svn.refresh_info();
                     self.svn.status();
                     self.svn.log(HISTORY_SCAN_LEN);
@@ -1923,8 +2050,7 @@ impl App {
                     // refresh it so the new commit shows up there too
                     // (refresh_after_op only reloads the log in the log tab)
                     if self.active_tab != Tab::Log {
-                        self.svn.log(HISTORY_SCAN_LEN);
-                        self.pending += 1;
+                        self.request_plain_log(HISTORY_SCAN_LEN);
                     }
                 }
                 Err(e) => self.show_error(format!("svn commit: {e}")),
@@ -2021,8 +2147,7 @@ impl App {
         self.svn.status();
         self.pending += 1;
         if self.active_tab == Tab::Log {
-            self.svn.log(HISTORY_SCAN_LEN);
-            self.pending += 1;
+            self.request_plain_log(HISTORY_SCAN_LEN);
         }
     }
 
@@ -2186,7 +2311,7 @@ mod tests {
     use crate::components::Context;
     use crate::queue::{ConfirmAction, InternalEvent, NeedsUpdate, Tab};
     use crate::svn::models::{
-        BlameLine, Credential, LogEntry, PreparedDiff, RemoteStatus, RemoteStatusEntry,
+        BlameLine, Credential, LogEntry, LogPage, PreparedDiff, RemoteStatus, RemoteStatusEntry,
         StatusEntry, SvnInfo,
     };
     use crate::svn::parser::parse_diff_content;
@@ -4143,6 +4268,198 @@ mod tests {
         app.queue.push(InternalEvent::LogLoadMore);
         app.handle_queue_events();
         assert!(rx.recv_timeout(Duration::from_millis(200)).is_err());
+    }
+
+    #[test]
+    fn my_commits_toggle_prefetch_reveal_and_stale_results() {
+        let Some(repo) = TestRepo::new() else { return };
+        let (mut app, rx) = app_with(&repo);
+        app.active_tab = Tab::Log;
+        app.me = Some("alice".into());
+
+        // Load a normal log first so we also have a pre-mine request id.
+        app.queue.push(InternalEvent::Update(NeedsUpdate::LOG));
+        app.handle_queue_events();
+        let plain = recv(&rx);
+        let AsyncSvnNotification::Log(plain_id, _) = plain else {
+            panic!("expected plain log request");
+        };
+        app.handle_async(plain);
+
+        // `m` enters the filtered view and issues a latest-200 scan.
+        app.queue.push(InternalEvent::ToggleMyCommits);
+        app.handle_queue_events();
+        let AsyncSvnNotification::LogMine { id, .. } = recv(&rx) else {
+            panic!("expected my-commits scan");
+        };
+        assert_eq!(app.log.my_author(), Some("alice"));
+        assert!(app.log.pending);
+
+        // A plain log issued before `m` finishing late must not overwrite it.
+        app.handle_async(AsyncSvnNotification::Log(
+            plain_id,
+            Ok(vec![log_entry(99, "stale")]),
+        ));
+        assert_eq!(app.log.my_author(), Some("alice"));
+        assert!(app.log.entries.is_empty());
+
+        // A mismatched mine request id is stale too.
+        app.handle_async(AsyncSvnNotification::LogMine {
+            id: id + 100,
+            result: Ok(LogPage {
+                entries: vec![log_entry(1, "stale")],
+                next_before: None,
+            }),
+        });
+        assert!(app.log.entries.is_empty());
+
+        // Initial page: 30 own commits from the latest 200 scan. Older
+        // history exists, so App immediately starts a background prefetch.
+        let initial: Vec<LogEntry> = (31..=60)
+            .rev()
+            .map(|r| log_entry_by(r, &format!("mine {r}"), "alice"))
+            .collect();
+        app.handle_async(AsyncSvnNotification::LogMine {
+            id,
+            result: Ok(LogPage {
+                entries: initial,
+                next_before: Some(31),
+            }),
+        });
+        assert_eq!(app.log.entries.len(), 30);
+        assert!(!app.log.pending);
+        // A stale normal pagination page whose before_rev happens to equal
+        // the filtered tail must not be appended into the mine view.
+        app.handle_async(AsyncSvnNotification::LogAppend {
+            before_rev: 31,
+            result: Ok(vec![log_entry(30, "not mine")]),
+        });
+        assert_eq!(app.log.entries.len(), 30);
+        let AsyncSvnNotification::LogMineAppend {
+            id: prefetch_id, ..
+        } = recv(&rx)
+        else {
+            panic!("expected background my-commits prefetch");
+        };
+
+        // Prefetched batch is buffered, not shown before the bottom.
+        let older: Vec<LogEntry> = (11..=30)
+            .rev()
+            .map(|r| log_entry_by(r, &format!("mine {r}"), "alice"))
+            .collect();
+        app.handle_async(AsyncSvnNotification::LogMineAppend {
+            id: prefetch_id,
+            result: Ok(LogPage {
+                entries: older,
+                next_before: Some(11),
+            }),
+        });
+        assert_eq!(app.log.entries.len(), 30);
+
+        // Moving to the bottom reveals those 20 and starts the next prefetch.
+        app.handle_input(&ts_key(KeyCode::End)).unwrap();
+        app.handle_queue_events();
+        assert_eq!(app.log.entries.len(), 50);
+        let AsyncSvnNotification::LogMineAppend { id: next_id, .. } = recv(&rx) else {
+            panic!("expected next background prefetch");
+        };
+
+        // Toggling `m` off returns to the normal log; the in-flight prefetch
+        // becomes stale and must not mutate the list.
+        app.handle_input(&ts_key(KeyCode::Char('m'))).unwrap();
+        app.handle_queue_events();
+        let AsyncSvnNotification::Log(plain_id2, _) = recv(&rx) else {
+            panic!("expected plain log reload");
+        };
+        assert_eq!(app.log.my_author(), None);
+        app.handle_async(AsyncSvnNotification::LogMineAppend {
+            id: next_id,
+            result: Ok(LogPage {
+                entries: vec![log_entry(1, "stale")],
+                next_before: None,
+            }),
+        });
+        assert_eq!(app.log.entries.len(), 50);
+        app.handle_async(AsyncSvnNotification::Log(
+            plain_id2,
+            Ok(vec![log_entry(70, "normal")]),
+        ));
+        assert_eq!(app.log.entries.len(), 1);
+        assert_eq!(app.log.selection_revision(), Some(70));
+    }
+
+    #[test]
+    fn my_commits_unknown_author_and_errors() {
+        let Some(repo) = TestRepo::new() else { return };
+        let (mut app, rx) = app_with(&repo);
+        app.active_tab = Tab::Log;
+
+        // No author known: no svn request, just an explanatory popup.
+        app.queue.push(InternalEvent::ToggleMyCommits);
+        app.handle_queue_events();
+        let Some(Popup::Msg(m)) = app.popups.last() else {
+            panic!("expected unknown-author popup");
+        };
+        assert!(m.message.contains(MSG.unknown_author), "{}", m.message);
+        assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
+        assert_eq!(app.log.my_author(), None);
+
+        app.me = Some("alice".into());
+        app.popups.clear();
+        app.queue.push(InternalEvent::ToggleMyCommits);
+        app.handle_queue_events();
+        let AsyncSvnNotification::LogMine { id, .. } = recv(&rx) else {
+            panic!("expected my-commits scan");
+        };
+        // Initial failure leaves the tab out of Loading and shows the error.
+        app.handle_async(AsyncSvnNotification::LogMine {
+            id,
+            result: Err("boom".into()),
+        });
+        assert!(matches!(app.popups.last(), Some(Popup::Msg(_))));
+        assert!(!app.log.pending);
+        app.popups.clear();
+
+        // Retry via F5 (still in mine mode) and answer with one commit plus
+        // more history -> auto prefetch starts.
+        app.queue.push(InternalEvent::Update(NeedsUpdate::LOG));
+        app.handle_queue_events();
+        let AsyncSvnNotification::LogMine { id, .. } = recv(&rx) else {
+            panic!("expected mine scan retry");
+        };
+        app.handle_async(AsyncSvnNotification::LogMine {
+            id,
+            result: Ok(LogPage {
+                entries: vec![log_entry_by(5, "mine", "alice")],
+                next_before: Some(5),
+            }),
+        });
+        let AsyncSvnNotification::LogMineAppend { id: prefetch1, .. } = recv(&rx) else {
+            panic!("expected prefetch");
+        };
+
+        // Ordinary prefetch failure shows an error and allows a retry when
+        // the user next reaches the bottom.
+        app.handle_async(AsyncSvnNotification::LogMineAppend {
+            id: prefetch1,
+            result: Err("boom".into()),
+        });
+        assert!(matches!(app.popups.last(), Some(Popup::Msg(_))));
+        app.popups.clear();
+        app.handle_input(&ts_key(KeyCode::End)).unwrap();
+        app.handle_queue_events();
+        let AsyncSvnNotification::LogMineAppend { id: prefetch2, .. } = recv(&rx) else {
+            panic!("expected prefetch retry");
+        };
+        // E195012 is the normal end of path history: no error popup.
+        app.handle_async(AsyncSvnNotification::LogMineAppend {
+            id: prefetch2,
+            result: Err("svn: E195012: path history starts here".into()),
+        });
+        assert!(app.popups.is_empty());
+        app.handle_input(&ts_key(KeyCode::End)).unwrap();
+        app.handle_queue_events();
+        assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
     }
 
     #[test]

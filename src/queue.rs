@@ -98,11 +98,14 @@ pub enum InternalEvent {
     OpenLogSearch,
     /// Live-update the log filter while typing in the search popup
     LogSearchInput(String),
+    /// Toggle the log tab's "my commits" view (`m`)
+    ToggleMyCommits,
     /// Open the status file filter popup (status tab)
     OpenStatusFilter,
     /// Live-update the status file filter while typing in the popup
     StatusFilterInput(String),
-    /// Load older revisions at the bottom of the log list
+    /// Load older revisions at the bottom of the log list; in "my commits"
+    /// mode this requests the next background batch of 20 matching commits
     LogLoadMore,
     /// Load the next page of a file's history (file history popup);
     /// `before_rev` is the oldest revision currently loaded

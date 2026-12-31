@@ -9,8 +9,8 @@ pub mod parser;
 
 use crossbeam_channel::Sender;
 use models::{
-    BlameLine, ConflictDetails, Credential, LogEntry, PreparedDiff, RemoteStatus, StatusEntry,
-    SvnInfo,
+    BlameLine, ConflictDetails, Credential, LogEntry, LogPage, PreparedDiff, RemoteStatus,
+    StatusEntry, SvnInfo,
 };
 use parser::parse_diff_content;
 use std::cell::RefCell;
@@ -83,6 +83,17 @@ pub enum AsyncSvnNotification {
     },
     /// `svn log` result; the id is a request sequence number, as on `Status`
     Log(u64, Result<Vec<LogEntry>, String>),
+    /// Author-filtered page from the latest branch history ("my commits");
+    /// `id` identifies the request so superseded results can be dropped
+    LogMine {
+        id: u64,
+        result: Result<LogPage, String>,
+    },
+    /// Older author-filtered batch prefetched in the background
+    LogMineAppend {
+        id: u64,
+        result: Result<LogPage, String>,
+    },
     /// `svn log` restricted to a single file
     FileLog {
         path: String,
@@ -600,6 +611,50 @@ impl Svn {
                 pattern: err_pattern,
                 result: Err(e),
             },
+        );
+        id
+    }
+
+    /// Scan the latest `scan_limit` revisions of the current branch and
+    /// return only the ones committed by `author`, plus the cursor for
+    /// older history (`None` once the scan reached the start of history).
+    ///
+    /// The scan is bounded so pressing `m` in the log tab stays quick even
+    /// on a huge repository; older matching commits are fetched separately
+    /// by [`Svn::log_mine_more`].
+    pub fn log_mine_recent(&self, author: &str, scan_limit: usize) -> u64 {
+        let cwd = self.cwd.clone();
+        let author = author.to_string();
+        let id = self.next_request_id();
+        self.spawn(
+            move || {
+                let limit = scan_limit.to_string();
+                let result =
+                    Self::run_in(&cwd, &["log", "-v", "-r", "HEAD:0", "-l", &limit]).map(|out| {
+                        let raw = parser::parse_log(&out);
+                        mine_recent_page(raw, &author, scan_limit)
+                    });
+                AsyncSvnNotification::LogMine { id, result }
+            },
+            move |e| AsyncSvnNotification::LogMine { id, result: Err(e) },
+        );
+        id
+    }
+
+    /// Fetch up to `limit` older commits by `author`, scanning below
+    /// `before_rev`. Runs entirely on a background thread and scans in
+    /// chunks until enough matching commits are collected or the branch
+    /// history is exhausted.
+    pub fn log_mine_more(&self, author: &str, before_rev: u64, limit: usize) -> u64 {
+        let cwd = self.cwd.clone();
+        let author = author.to_string();
+        let id = self.next_request_id();
+        self.spawn(
+            move || {
+                let result = mine_more_page(&cwd, &author, before_rev, limit);
+                AsyncSvnNotification::LogMineAppend { id, result }
+            },
+            move |e| AsyncSvnNotification::LogMineAppend { id, result: Err(e) },
         );
         id
     }
@@ -1405,6 +1460,107 @@ impl Svn {
     }
 }
 
+/// Revisions scanned per background chunk while collecting older commits
+/// by one author. Chunking avoids spawning one process per tiny range while
+/// still bounding each `svn log` invocation.
+const MINE_LOG_SCAN_BATCH: usize = 200;
+
+/// Build the first author-filtered page from a bounded recent-history scan.
+fn mine_recent_page(raw: Vec<LogEntry>, author: &str, scan_limit: usize) -> LogPage {
+    let scanned = raw.len();
+    let oldest = raw.last().map(|e| e.revision);
+    // A short page means the scan reached r1; an exactly-full page only
+    // has older history when its oldest revision is above 1.
+    let next_before = if scanned < scan_limit {
+        None
+    } else {
+        oldest.filter(|rev| *rev > 1)
+    };
+    let entries = raw.into_iter().filter(|e| e.author == author).collect();
+    LogPage {
+        entries,
+        next_before,
+    }
+}
+
+/// Collect up to `limit` older commits by `author` below `before_rev`.
+/// Scans revisions in chunks until enough matches are found or history ends.
+fn mine_more_page(
+    cwd: &Path,
+    author: &str,
+    before_rev: u64,
+    limit: usize,
+) -> Result<LogPage, String> {
+    if limit == 0 || before_rev <= 1 {
+        return Ok(LogPage {
+            entries: Vec::new(),
+            next_before: None,
+        });
+    }
+
+    let mut entries: Vec<LogEntry> = Vec::new();
+    let mut cursor = before_rev;
+    let batch = MINE_LOG_SCAN_BATCH.to_string();
+
+    while entries.len() < limit && cursor > 1 {
+        let range = format!("{}:0", cursor.saturating_sub(1));
+        let out = match Svn::run_in(cwd, &["log", "-v", "-r", &range, "-l", &batch]) {
+            Ok(out) => out,
+            // A working copy rooted at a subdirectory hits E195012 at the
+            // start of its path history: the same normal endpoint the plain
+            // log pagination treats as exhaustion, not an error.
+            Err(e) if e.contains("E195012") => {
+                return Ok(LogPage {
+                    entries,
+                    next_before: None,
+                });
+            }
+            Err(e) => return Err(e),
+        };
+        let raw = parser::parse_log(&out);
+        let scanned = raw.len();
+        let Some(oldest) = raw.last().map(|e| e.revision) else {
+            break;
+        };
+        let batch_exhausted = scanned < MINE_LOG_SCAN_BATCH || oldest <= 1;
+        let hits: Vec<LogEntry> = raw.into_iter().filter(|e| e.author == author).collect();
+        let remaining = limit - entries.len();
+
+        if hits.len() > remaining {
+            // More matching commits in this chunk than the page wants; keep
+            // the newest `remaining` and continue just below the last one.
+            // Any leftover matches older than it will be returned next time.
+            entries.extend(hits.into_iter().take(remaining));
+            let last_rev = entries.last().map(|e| e.revision).unwrap_or(1);
+            return Ok(LogPage {
+                entries,
+                next_before: (last_rev > 1).then_some(last_rev),
+            });
+        }
+
+        entries.extend(hits);
+        if entries.len() == limit {
+            // All matches in this chunk were consumed. Continue below the
+            // whole chunk, not below the last match, so non-matching
+            // revisions already scanned are not fetched again.
+            let next_before = (!batch_exhausted).then_some(oldest);
+            return Ok(LogPage {
+                entries,
+                next_before,
+            });
+        }
+        if batch_exhausted {
+            break;
+        }
+        cursor = oldest;
+    }
+
+    Ok(LogPage {
+        entries,
+        next_before: None,
+    })
+}
+
 /// Cap for the whole-file view: past this the file is refused with a
 /// message instead of being loaded into the UI.
 const MAX_FILE_VIEW_BYTES: u64 = 8 * 1024 * 1024;
@@ -2116,6 +2272,134 @@ mod tests {
             } => {
                 assert_eq!(entries.len(), 1);
                 assert_eq!(entries[0].revision, 1);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    /// Latest-N scan: filter to one author, and return the oldest scanned
+    /// revision as the cursor for older history (or `None` at history end).
+    #[test]
+    fn log_mine_recent_filters_author_and_returns_cursor() {
+        let Some(repo) = TestRepo::new() else { return };
+        let authors = ["alice-test", "bob-test"];
+        for (i, who) in (0..6).map(|i| authors[i % 2]).enumerate() {
+            test_support::write_file(&repo.wc.join("Cargo.toml"), &format!("version = {i}\n"));
+            repo.svn(&["commit", "-m", &format!("c{i}"), "--username", who]);
+        }
+        let (tx, rx) = unbounded();
+        let c = Svn::new(repo.wc.clone(), tx);
+
+        // r7..r4 scanned: alice-test owns r6 and r4; older history starts < r4
+        c.log_mine_recent("alice-test", 4);
+        match recv(&rx) {
+            AsyncSvnNotification::LogMine {
+                result: Ok(page), ..
+            } => {
+                assert_eq!(
+                    page.entries.iter().map(|e| e.revision).collect::<Vec<_>>(),
+                    vec![6, 4]
+                );
+                assert!(page.entries.iter().all(|e| e.author == "alice-test"));
+                assert_eq!(page.next_before, Some(4));
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        // scanning more than the whole history exhausts the cursor
+        c.log_mine_recent("alice-test", 100);
+        match recv(&rx) {
+            AsyncSvnNotification::LogMine {
+                result: Ok(page), ..
+            } => {
+                assert_eq!(
+                    page.entries.iter().map(|e| e.revision).collect::<Vec<_>>(),
+                    vec![6, 4, 2]
+                );
+                assert_eq!(page.next_before, None);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        // no matches still leaves a cursor for older history
+        c.log_mine_recent("nobody", 4);
+        match recv(&rx) {
+            AsyncSvnNotification::LogMine {
+                result: Ok(page), ..
+            } => {
+                assert!(page.entries.is_empty());
+                assert_eq!(page.next_before, Some(4));
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    /// Older author-filtered batches scan below the cursor, cap the page at
+    /// the requested count, and do not skip leftover matches within a chunk.
+    #[test]
+    fn log_mine_more_scans_chunks_and_resumes_cursor() {
+        let Some(repo) = TestRepo::new() else { return };
+        let authors = ["alice-test", "bob-test"];
+        for (i, who) in (0..6).map(|i| authors[i % 2]).enumerate() {
+            test_support::write_file(&repo.wc.join("Cargo.toml"), &format!("version = {i}\n"));
+            repo.svn(&["commit", "-m", &format!("c{i}"), "--username", who]);
+        }
+        let (tx, rx) = unbounded();
+        let c = Svn::new(repo.wc.clone(), tx);
+
+        // below r4: only r2 is alice-test; history ends (seed r1 is other)
+        c.log_mine_more("alice-test", 4, 10);
+        match recv(&rx) {
+            AsyncSvnNotification::LogMineAppend {
+                result: Ok(page), ..
+            } => {
+                assert_eq!(page.entries.len(), 1);
+                assert_eq!(page.entries[0].revision, 2);
+                assert_eq!(page.next_before, None);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        // one at a time: matches left inside a chunk must not be skipped
+        c.log_mine_more("alice-test", 7, 1);
+        match recv(&rx) {
+            AsyncSvnNotification::LogMineAppend {
+                result: Ok(page), ..
+            } => {
+                assert_eq!(page.entries[0].revision, 6);
+                assert_eq!(page.next_before, Some(6));
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+        c.log_mine_more("alice-test", 6, 1);
+        match recv(&rx) {
+            AsyncSvnNotification::LogMineAppend {
+                result: Ok(page), ..
+            } => {
+                assert_eq!(page.entries[0].revision, 4);
+                assert_eq!(page.next_before, Some(4));
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+        c.log_mine_more("alice-test", 4, 1);
+        match recv(&rx) {
+            AsyncSvnNotification::LogMineAppend {
+                result: Ok(page), ..
+            } => {
+                assert_eq!(page.entries[0].revision, 2);
+                assert_eq!(page.next_before, None);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        // no revisions below r1
+        c.log_mine_more("alice-test", 1, 20);
+        match recv(&rx) {
+            AsyncSvnNotification::LogMineAppend {
+                result: Ok(page), ..
+            } => {
+                assert!(page.entries.is_empty());
+                assert_eq!(page.next_before, None);
             }
             other => panic!("unexpected: {other:?}"),
         }

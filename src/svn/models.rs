@@ -110,6 +110,18 @@ impl LogEntry {
     }
 }
 
+/// A page of log entries filtered by author, plus the exclusive cursor
+/// for continuing older history.
+///
+/// `next_before` follows the pagination convention of `LogAppend`: the
+/// next request scans revisions strictly below it (`next_before - 1:0`).
+/// `None` means the start of the branch history was reached.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LogPage {
+    pub entries: Vec<LogEntry>,
+    pub next_before: Option<u64>,
+}
+
 /// One cached authentication credential from `svn auth`.
 ///
 /// Only what svnui needs is kept: the authentication realm (its leading

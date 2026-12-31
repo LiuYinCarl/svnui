@@ -76,6 +76,20 @@ pub struct Msg {
     pub which_key_help: &'static str,
     /// Which-key panel footer prefix when some hints did not fit
     pub which_key_more: &'static str,
+    /// Log tab: current SVN author could not be determined (`m` shortcut)
+    pub unknown_author: &'static str,
+    /// Log tab: my-commits title suffix while older batches prefetch
+    pub loading_older: &'static str,
+}
+
+/// Title suffix for the log tab's "my commits" view.
+pub fn my_log_title(author: &str, recent: usize) -> String {
+    format!("my commits: {author} (latest {recent})")
+}
+
+/// Empty-list message for the "my commits" view.
+pub fn empty_my_log(recent: usize) -> String {
+    format!("No own commits in the latest {recent}")
 }
 
 pub const MSG: Msg = Msg {
@@ -111,4 +125,6 @@ pub const MSG: Msg = Msg {
     which_key_close: "Ctrl+h close",
     which_key_help: "? help",
     which_key_more: "… more",
+    unknown_author: "Cannot determine the current SVN user yet — commit once or configure cached credentials",
+    loading_older: "loading older…",
 };

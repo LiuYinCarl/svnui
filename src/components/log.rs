@@ -3,8 +3,8 @@
 use super::{Context, DrawableComponent, EventState};
 use crate::keys::{KeyAction, key_match};
 use crate::queue::{ConfirmAction, InternalEvent};
-use crate::strings::TITLE;
-use crate::svn::models::LogEntry;
+use crate::strings::{MSG, TITLE};
+use crate::svn::models::{LogEntry, LogPage};
 use crate::ui::{self, style::Theme};
 use crossterm::event::Event;
 use ratatui::Frame;
@@ -16,7 +16,12 @@ use std::cell::Cell;
 
 /// Status-bar shortcut hints shown while the log tab is active.
 pub const HINTS: &str =
-    "enter/d diff  spc mark  v info  p paths  o update-to  / search  tab pane  F5";
+    "enter/d diff  spc mark  v info  p paths  o update-to  / search  m mine  tab pane  F5";
+
+/// Latest revisions scanned when `m` shows the current user's commits.
+pub const MY_LOG_RECENT: usize = 200;
+/// Older matching commits fetched per background/scroll batch.
+pub const MY_LOG_PAGE: usize = 20;
 
 /// Which log-tab pane has keyboard focus (Tab toggles).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,6 +54,14 @@ pub struct LogComponent {
     /// (svn E195012 on the last page): stop paginating until the next
     /// full reload (`update`)
     history_exhausted: bool,
+    /// Active "my commits" view: the SVN author being shown
+    mine: Option<String>,
+    /// Exclusive cursor for older commits by `mine`; `None` = exhausted
+    mine_cursor: Option<u64>,
+    /// A background prefetch for older own commits is in flight
+    mine_prefetching: bool,
+    /// Prefetched next batch, held until the list reaches its bottom
+    prefetched: Vec<LogEntry>,
 }
 
 impl LogComponent {
@@ -66,6 +79,10 @@ impl LogComponent {
             marks: std::collections::BTreeSet::new(),
             loading_more: false,
             history_exhausted: false,
+            mine: None,
+            mine_cursor: None,
+            mine_prefetching: false,
+            prefetched: Vec::new(),
         }
     }
 
@@ -74,6 +91,7 @@ impl LogComponent {
         self.loading_more = false;
         // a full reload starts pagination from scratch
         self.history_exhausted = false;
+        self.clear_mine();
         self.entries = entries;
         let len = self.visible_indices().len();
         self.selection = self.selection.min(len.saturating_sub(1));
@@ -85,6 +103,115 @@ impl LogComponent {
     pub fn fail_load(&mut self) {
         self.pending = false;
         self.loading_more = false;
+        self.mine_prefetching = false;
+    }
+
+    /// The author currently shown in "my commits" mode, if active.
+    pub fn my_author(&self) -> Option<&str> {
+        self.mine.as_deref()
+    }
+
+    /// Switch the log list to a loading "my commits" view for `author`.
+    pub fn begin_mine(&mut self, author: String) {
+        self.mine = Some(author);
+        self.search = None;
+        self.pending = true;
+        self.loading_more = false;
+        self.history_exhausted = false;
+        self.mine_cursor = None;
+        self.mine_prefetching = false;
+        self.prefetched.clear();
+        self.entries.clear();
+        self.filter.clear();
+        self.selection = 0;
+        self.scroll.set(0);
+        self.detail_scroll.set(0);
+    }
+
+    /// Exit "my commits" mode (the entries stay until the next list arrives).
+    pub fn clear_mine(&mut self) {
+        self.mine = None;
+        self.mine_cursor = None;
+        self.mine_prefetching = false;
+        self.prefetched.clear();
+    }
+
+    /// Initial filtered page arrived: show it and arm the older cursor.
+    pub fn update_mine(&mut self, page: LogPage) {
+        self.pending = false;
+        self.loading_more = false;
+        self.history_exhausted = false;
+        self.mine_prefetching = false;
+        self.mine_cursor = page.next_before;
+        self.prefetched.clear();
+        self.entries = page.entries;
+        let len = self.visible_indices().len();
+        self.selection = self.selection.min(len.saturating_sub(1));
+    }
+
+    /// A failed initial "my commits" load: stop the spinner; F5 retries
+    /// the same filtered view.
+    pub fn fail_mine_load(&mut self) {
+        self.pending = false;
+        self.mine_cursor = None;
+        self.mine_prefetching = false;
+        self.prefetched.clear();
+    }
+
+    /// Reserve the prefetch slot for the next older own-commit batch. Returns
+    /// `(author, before_rev)` only when no batch is already buffered/in flight.
+    pub fn begin_mine_prefetch(&mut self) -> Option<(String, u64)> {
+        if self.mine.is_none()
+            || self.pending
+            || self.mine_prefetching
+            || !self.prefetched.is_empty()
+        {
+            return None;
+        }
+        let cursor = self.mine_cursor?;
+        let author = self.mine.clone()?;
+        self.mine_prefetching = true;
+        Some((author, cursor))
+    }
+
+    /// Older-own-commit batch arrived. Keep it hidden until the user reaches
+    /// the bottom; if they are already there, reveal it immediately and let
+    /// `reveal_prefetched` kick off the next background batch.
+    pub fn update_mine_prefetch(&mut self, page: LogPage) {
+        self.mine_prefetching = false;
+        if self.mine.is_none() {
+            return;
+        }
+        self.mine_cursor = page.next_before;
+        self.prefetched = page.entries;
+        if !self.prefetched.is_empty() {
+            let len = self.visible_indices().len();
+            if ui::near_list_end(self.selection, len) {
+                self.reveal_prefetched();
+            }
+        }
+    }
+
+    /// Reveal the buffered batch and request the next background prefetch.
+    fn reveal_prefetched(&mut self) {
+        if self.prefetched.is_empty() {
+            return;
+        }
+        self.entries.append(&mut self.prefetched);
+        if self.mine_cursor.is_some() && !self.mine_prefetching {
+            self.ctx.queue.push(InternalEvent::LogLoadMore);
+        }
+    }
+
+    /// A prefetch failed; allow a retry when the user next reaches the bottom.
+    pub fn fail_mine_prefetch(&mut self) {
+        self.mine_prefetching = false;
+    }
+
+    /// The branch history ended (or svn E195012 on a subdirectory wc root).
+    pub fn mark_mine_exhausted(&mut self) {
+        self.mine_prefetching = false;
+        self.mine_cursor = None;
     }
 
     /// Append older revisions (pagination result).
@@ -205,6 +332,21 @@ impl LogComponent {
     /// paged: `log_search` already scans and returns the full history.
     /// Nor is an exhausted history (svn E195012 at the path's start).
     fn maybe_load_more(&mut self) {
+        if self.mine.is_some() {
+            if self.pending {
+                return;
+            }
+            let len = self.visible_indices().len();
+            if !ui::near_list_end(self.selection, len) {
+                return;
+            }
+            if !self.prefetched.is_empty() {
+                self.reveal_prefetched();
+            } else if self.mine_cursor.is_some() && !self.mine_prefetching {
+                self.ctx.queue.push(InternalEvent::LogLoadMore);
+            }
+            return;
+        }
         if self.loading_more || self.search.is_some() || self.history_exhausted {
             return;
         }
@@ -316,6 +458,8 @@ impl LogComponent {
             self.request_diff();
         } else if key_match(k, KeyAction::Filter) {
             self.ctx.queue.push(InternalEvent::OpenLogSearch);
+        } else if key_match(k, KeyAction::ToggleMyCommits) {
+            self.ctx.queue.push(InternalEvent::ToggleMyCommits);
         } else if key_match(k, KeyAction::UpdateToRevision) {
             if let Some(rev) = self.selection_revision() {
                 self.ctx
@@ -329,7 +473,8 @@ impl LogComponent {
         } else if key_match(k, KeyAction::Help) {
             self.ctx.queue.push(InternalEvent::OpenHelp);
         } else if key_match(k, KeyAction::Escape) {
-            // Esc clears an active filter first, then leaves the tab
+            // Esc clears an active filter first, then exits mine/search,
+            // and only then leaves the tab
             if !self.filter.is_empty() {
                 self.filter.clear();
                 self.selection = 0;
@@ -339,6 +484,16 @@ impl LogComponent {
                         .queue
                         .push(InternalEvent::Update(crate::queue::NeedsUpdate::LOG));
                 }
+            } else if self.mine.is_some() {
+                self.clear_mine();
+                self.ctx
+                    .queue
+                    .push(InternalEvent::Update(crate::queue::NeedsUpdate::LOG));
+            } else if self.search.is_some() {
+                self.clear_search();
+                self.ctx
+                    .queue
+                    .push(InternalEvent::Update(crate::queue::NeedsUpdate::LOG));
             } else {
                 self.ctx
                     .queue
@@ -376,6 +531,13 @@ impl DrawableComponent for LogComponent {
 
         // ---- left: revision list ----
         let mut title = TITLE.log.to_string();
+        if let Some(author) = &self.mine {
+            title.push_str("  ");
+            title.push_str(&crate::strings::my_log_title(author, MY_LOG_RECENT));
+            if self.mine_prefetching {
+                title.push_str(&format!(" ({})", MSG.loading_older));
+            }
+        }
         if !self.filter.is_empty() {
             // make the two search modes distinguishable at a glance:
             // typing in the popup only filtered what is loaded, Enter
@@ -420,11 +582,13 @@ impl DrawableComponent for LogComponent {
         let visible = self.visible_indices();
         if visible.is_empty() {
             // a filter with no local matches is not "no revisions": say so
-            // and point at the full-history search
-            let msg = if !self.filter.is_empty() && self.search.is_none() {
-                crate::strings::MSG.empty_log_filtered
+            // and point at the full-history search (even inside the mine view)
+            let msg: String = if !self.filter.is_empty() && self.search.is_none() {
+                MSG.empty_log_filtered.to_string()
+            } else if self.mine.is_some() {
+                crate::strings::empty_my_log(MY_LOG_RECENT)
             } else {
-                crate::strings::MSG.empty_log
+                MSG.empty_log.to_string()
             };
             f.render_widget(
                 ratatui::widgets::Paragraph::new(Line::from(Span::styled(msg, theme.dim))),
@@ -753,6 +917,132 @@ mod tests {
         // oldest is now r1: no more pages
         c.event(&ts::key(crossterm::event::KeyCode::End)).unwrap();
         assert!(q.pop().is_none());
+    }
+
+    #[test]
+    fn my_commits_toggle_key_title_and_escape() {
+        let (mut c, q) = comp();
+        c.event(&ts::key(crossterm::event::KeyCode::Char('m')))
+            .unwrap();
+        assert!(matches!(q.pop(), Some(InternalEvent::ToggleMyCommits)));
+
+        c.begin_mine("alice".into());
+        assert!(c.pending);
+        assert!(c.entries.is_empty());
+        c.update_mine(LogPage {
+            entries: vec![entry(3, "alice", "third"), entry(1, "alice", "first")],
+            next_before: Some(1),
+        });
+        assert_eq!(c.my_author(), Some("alice"));
+        let t = ts::render(120, 12, |f| {
+            c.draw(f, Rect::new(0, 0, 120, 12)).unwrap();
+        });
+        let s = ts::dump(&t);
+        assert!(s.contains("my commits: alice (latest 200)"), "{s}");
+
+        // Esc clears a local filter first and keeps the mine view
+        c.set_filter("third".into());
+        c.event(&ts::key(crossterm::event::KeyCode::Esc)).unwrap();
+        assert!(c.filter().is_empty());
+        assert_eq!(c.my_author(), Some("alice"));
+        assert!(q.pop().is_none());
+        // a second Esc exits mine mode and asks App to reload the plain log
+        c.event(&ts::key(crossterm::event::KeyCode::Esc)).unwrap();
+        assert_eq!(c.my_author(), None);
+        assert!(matches!(
+            q.pop(),
+            Some(InternalEvent::Update(NeedsUpdate::LOG))
+        ));
+    }
+
+    #[test]
+    fn my_commits_prefetch_buffers_until_bottom_then_requests_next() {
+        let (mut c, q) = comp();
+        c.begin_mine("alice".into());
+        let initial: Vec<LogEntry> = (31..=60)
+            .rev()
+            .map(|r| entry(r, "alice", &format!("mine {r}")))
+            .collect();
+        c.update_mine(LogPage {
+            entries: initial,
+            next_before: Some(31),
+        });
+        assert_eq!(c.entries.len(), 30);
+
+        // App reserves the background prefetch slot right after initial load.
+        assert_eq!(c.begin_mine_prefetch(), Some(("alice".to_string(), 31)));
+        // A prefetch arriving while the user is still near the top is held back.
+        let prefetched: Vec<LogEntry> = (11..=30)
+            .rev()
+            .map(|r| entry(r, "alice", &format!("mine {r}")))
+            .collect();
+        c.update_mine_prefetch(LogPage {
+            entries: prefetched,
+            next_before: Some(11),
+        });
+        assert_eq!(c.entries.len(), 30, "prefetch stays hidden until bottom");
+        assert!(
+            c.begin_mine_prefetch().is_none(),
+            "buffer blocks next fetch"
+        );
+
+        // Reaching the bottom reveals the batch and immediately asks for the next.
+        c.event(&ts::key(crossterm::event::KeyCode::End)).unwrap();
+        assert_eq!(c.entries.len(), 50);
+        assert!(matches!(q.pop(), Some(InternalEvent::LogLoadMore)));
+        assert_eq!(c.begin_mine_prefetch(), Some(("alice".to_string(), 11)));
+    }
+
+    #[test]
+    fn my_commits_prefetch_arriving_at_bottom_is_revealed_and_continues() {
+        let (mut c, q) = comp();
+        c.begin_mine("alice".into());
+        c.update_mine(LogPage {
+            entries: vec![entry(3, "alice", "third"), entry(2, "alice", "second")],
+            next_before: Some(2),
+        });
+        assert!(c.begin_mine_prefetch().is_some());
+        // selection 0 is near the bottom of a 2-entry list: reveal immediately
+        c.update_mine_prefetch(LogPage {
+            entries: vec![entry(1, "alice", "first")],
+            next_before: Some(1),
+        });
+        assert_eq!(c.entries.len(), 3);
+        assert_eq!(c.selection_revision(), Some(3));
+        assert!(matches!(q.pop(), Some(InternalEvent::LogLoadMore)));
+    }
+
+    #[test]
+    fn my_commits_filter_and_empty_message() {
+        let (mut c, _q) = comp();
+        c.begin_mine("alice".into());
+        c.update_mine(LogPage {
+            entries: vec![entry(3, "alice", "fix parser"), entry(2, "alice", "docs")],
+            next_before: None,
+        });
+        c.set_filter("fix".into());
+        assert_eq!(c.visible_indices().len(), 1);
+        assert_eq!(c.selection_revision(), Some(3));
+        c.update_mine(LogPage {
+            entries: vec![],
+            next_before: None,
+        });
+        // An active filter hiding an empty list must not claim the author
+        // has no commits in the latest 200.
+        let t = ts::render(160, 10, |f| {
+            c.draw(f, Rect::new(0, 0, 160, 10)).unwrap();
+        });
+        let filtered = ts::dump(&t);
+        assert!(
+            filtered.contains("No match in loaded commits"),
+            "{filtered}"
+        );
+        assert!(!filtered.contains("No own commits"), "{filtered}");
+        c.set_filter(String::new());
+        let t = ts::render(160, 10, |f| {
+            c.draw(f, Rect::new(0, 0, 160, 10)).unwrap();
+        });
+        assert!(ts::dump(&t).contains("No own commits in the latest 200"));
     }
 
     #[test]
