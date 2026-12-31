@@ -62,6 +62,9 @@ pub struct StatusTreeComponent {
     scroll: std::cell::Cell<usize>,
     /// Paths included in the commit set (staged)
     pub staged: HashSet<String>,
+    /// Paths explicitly removed from the commit set. Used so expanding a
+    /// staged added directory does not pull an unstaged child back in.
+    unstaged: HashSet<String>,
     /// `Some(n)` while a `.svnignore` filter is active and hid `n` status
     /// entries (shown in the title so the filter is not mistaken for a
     /// bug); `None` when no `.svnignore` is in effect
@@ -95,6 +98,7 @@ impl StatusTreeComponent {
             selection: 0,
             scroll: std::cell::Cell::new(0),
             staged: HashSet::new(),
+            unstaged: HashSet::new(),
             svnignore_hidden: None,
             filter: String::new(),
             flat: false,
@@ -136,7 +140,7 @@ impl StatusTreeComponent {
     /// add is still in flight (and after the dir was collapsed). Keep it
     /// while the file exists on disk — a deleted one is pruned as usual.
     fn prune_staged(&mut self) {
-        if self.staged.is_empty() {
+        if self.staged.is_empty() && self.unstaged.is_empty() {
             return;
         }
         let present: HashSet<&str> = self.entries.iter().map(|e| e.path.as_str()).collect();
@@ -147,12 +151,14 @@ impl StatusTreeComponent {
             .map(|e| e.path.as_str())
             .collect();
         let root = &self.root;
-        self.staged.retain(|p| {
+        let valid = |p: &String| {
             present.contains(p.as_str())
                 || (!root.as_os_str().is_empty()
                     && under_unversioned_dir(p, &unversioned_dirs)
                     && std::fs::symlink_metadata(root.join(p)).is_ok())
-        });
+        };
+        self.staged.retain(&valid);
+        self.unstaged.retain(&valid);
     }
 
     /// Set the working-copy root that status paths are relative to. The
@@ -275,6 +281,7 @@ impl StatusTreeComponent {
     pub fn set_staged(&mut self, paths: &[String]) {
         for p in paths {
             self.staged.insert(p.clone());
+            self.unstaged.remove(p);
         }
         if !paths.is_empty() {
             self.counts_dirty.set(true);
@@ -284,6 +291,7 @@ impl StatusTreeComponent {
     pub fn unset_staged(&mut self, paths: &[String]) {
         for p in paths {
             self.staged.remove(p);
+            self.unstaged.insert(p.clone());
         }
         if !paths.is_empty() {
             self.counts_dirty.set(true);
@@ -295,6 +303,7 @@ impl StatusTreeComponent {
             self.counts_dirty.set(true);
         }
         self.staged.clear();
+        self.unstaged.clear();
     }
 
     /// Record how many status entries a `.svnignore` filter hid (`None` =
@@ -311,6 +320,24 @@ impl StatusTreeComponent {
         self.staged
             .iter()
             .any(|p| by_path.get(p.as_str()).is_some_and(|e| e.is_dir))
+    }
+
+    /// Paths that must be reverted recursively because SVN rejects an
+    /// `--depth empty` revert on them (or would leave their children
+    /// scheduled/missing): scheduled add/delete/replace and missing dirs.
+    /// Normal directories with property edits stay non-recursive so child
+    /// modifications not selected for revert are preserved.
+    pub fn revert_recursive_paths(&self, paths: &[String]) -> Vec<String> {
+        let by_path = self.entries_by_path();
+        paths
+            .iter()
+            .filter(|p| {
+                by_path
+                    .get(p.as_str())
+                    .is_some_and(|e| e.is_dir && matches!(e.status, 'A' | 'D' | '!' | 'R'))
+            })
+            .cloned()
+            .collect()
     }
 
     /// Whether any of the given paths is a directory with a status entry.
@@ -385,7 +412,7 @@ impl StatusTreeComponent {
                     }
                     ancestor = parent;
                 };
-                if under_target && seen.insert(e.path.clone()) {
+                if under_target && !self.unstaged.contains(&e.path) && seen.insert(e.path.clone()) {
                     out.push(e.path.clone());
                 }
             }
@@ -1546,6 +1573,7 @@ mod tests {
             selection: 0,
             scroll: std::cell::Cell::new(0),
             staged: HashSet::new(),
+            unstaged: HashSet::new(),
             svnignore_hidden: None,
             filter: String::new(),
             flat: false,
@@ -2873,6 +2901,66 @@ mod interaction_tests {
                 "newdir/a.txt".to_string(),
                 "newdir/b.txt".to_string()
             ]
+        );
+    }
+
+    #[test]
+    fn revert_recursive_paths_only_for_dirs_that_need_recursion() {
+        let (c, _q) = comp_with(vec![
+            dir_entry('M', "props"),
+            entry('M', "props/a.txt"),
+            dir_entry('A', "added"),
+            dir_entry('D', "deleted"),
+            dir_entry('!', "missing"),
+            dir_entry('R', "replaced"),
+        ]);
+        // plain prop-only dir stays non-recursive so unselected children
+        // are not reverted along with it
+        assert!(c.revert_recursive_paths(&["props".into()]).is_empty());
+        for path in ["added", "deleted", "missing", "replaced"] {
+            assert_eq!(
+                c.revert_recursive_paths(&[path.into()]),
+                vec![path.to_string()]
+            );
+        }
+        assert_eq!(
+            c.revert_recursive_paths(&["props".into(), "added".into(), "props/a.txt".into()]),
+            vec!["added".to_string()]
+        );
+    }
+
+    #[test]
+    fn expand_commit_paths_skips_explicitly_unstaged_children() {
+        let (mut c, _q) = comp_with(vec![
+            dir_entry('A', "newdir"),
+            entry('A', "newdir/a.txt"),
+            entry('A', "newdir/b.txt"),
+        ]);
+        c.set_staged(&[
+            "newdir".to_string(),
+            "newdir/a.txt".to_string(),
+            "newdir/b.txt".to_string(),
+        ]);
+        c.unset_staged(&["newdir/a.txt".to_string()]);
+        let expanded = c.expand_commit_paths(&["newdir".to_string(), "newdir/b.txt".to_string()]);
+        assert_eq!(expanded, vec!["newdir", "newdir/b.txt"]);
+
+        // even with only one child, un-staging it must stick
+        let (mut one, _q) = comp_with(vec![
+            dir_entry('A', "single"),
+            entry('A', "single/only.txt"),
+        ]);
+        one.set_staged(&["single".to_string(), "single/only.txt".to_string()]);
+        one.unset_staged(&["single/only.txt".to_string()]);
+        assert_eq!(
+            one.expand_commit_paths(&["single".to_string()]),
+            vec!["single"]
+        );
+        // re-staging the child re-includes it
+        one.set_staged(&["single/only.txt".to_string()]);
+        assert_eq!(
+            one.expand_commit_paths(&["single".to_string()]),
+            vec!["single", "single/only.txt"]
         );
     }
 

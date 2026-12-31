@@ -90,6 +90,14 @@ pub enum InternalEvent {
     /// the diff is limited to that one file — a working-copy-root-relative
     /// path (file history popup, blame popup).
     RequestRevisionDiff(u64, Option<String>),
+    /// Request a revision diff for a repository-root-relative changed path
+    /// from `svn log -v` (log tab `p`). `action` selects the peg revision:
+    /// deleted paths must be resolved just before the deletion revision.
+    RequestRepositoryPathDiff {
+        revision: u64,
+        action: char,
+        path: String,
+    },
     /// Request a combined diff of several marked revisions (log tab)
     RequestRangeDiff(Vec<u64>),
     /// Search the full commit history (Enter in the log search popup)
@@ -146,8 +154,9 @@ pub enum ConfirmAction {
     Update,
     /// Run `svn cleanup` on the working copy (remove stale write locks)
     Cleanup,
-    /// Kill the currently running cancellable mutation (update/switch/cleanup)
-    CancelOperation,
+    /// Kill a specific running cancellable mutation (update/switch/cleanup),
+    /// identified by the id assigned when it was queued
+    CancelOperation(u64),
     /// Update working copy to a revision
     UpdateToRevision(u64),
     /// Switch the working copy to another branch/target (`svn switch`)

@@ -203,6 +203,12 @@ pub fn parse_status(output: &str, root: &std::path::Path) -> Vec<StatusEntry> {
         if line.starts_with("      >") {
             continue;
         }
+        // `svn status` groups entries in a changelist under a header like
+        // `--- Changelist 'feature':`. The column parser would otherwise
+        // read the tail from byte 8 as a path and stage a phantom file.
+        if line.starts_with("--- Changelist '") && line.ends_with("':") {
+            continue;
+        }
         let Some(path) = line.get(8..) else {
             continue;
         };
@@ -980,6 +986,18 @@ Last Changed Date: 2026-01-01 10:00:00 +0000 (Thu, 01 Jan 2026)
         assert_eq!(entries[1].path, "newfile.txt");
         assert_eq!(entries[2].status, 'A');
         assert_eq!(entries[2].path, "src/foo.rs");
+    }
+
+    #[test]
+    fn test_parse_status_skips_changelist_headers() {
+        let out =
+            "--- Changelist 'feature':\nM       a.txt\n--- Changelist 'other':\n?       b.txt\n";
+        let entries = parse_status(out, no_root());
+        assert_eq!(entries.len(), 2, "{entries:?}");
+        assert_eq!(entries[0].status, 'M');
+        assert_eq!(entries[0].path, "a.txt");
+        assert_eq!(entries[1].status, '?');
+        assert_eq!(entries[1].path, "b.txt");
     }
 
     #[test]

@@ -777,6 +777,7 @@ impl Harness {
         self.stats.refreshes += 1;
         if self.rng.below(3) == 0 {
             self.input(key(KeyCode::Char('u')));
+            self.settle(); // remote-status preview is asynchronous
             if !matches!(self.app.popups.last(), Some(Popup::Confirm(_))) {
                 self.fail("expected update confirmation popup");
             }

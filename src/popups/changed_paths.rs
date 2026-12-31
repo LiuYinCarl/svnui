@@ -116,16 +116,19 @@ impl DrawableComponent for ChangedPathsPopup {
         } else if key_match(k, KeyAction::End) {
             self.selection = self.paths.len().saturating_sub(1);
         } else if key_match(k, KeyAction::Enter) {
-            let path = self
+            let target = self
                 .paths
                 .get(self.selection)
-                .map(|(_, p)| changed_path_target(p).to_string());
-            if let Some(path) = path {
+                .map(|(action, p)| (*action, changed_path_target(p).to_string()));
+            if let Some((action, path)) = target {
                 self.ctx.queue.push(InternalEvent::ClosePopup);
-                self.ctx.queue.push(InternalEvent::RequestRevisionDiff(
-                    self.revision,
-                    Some(path),
-                ));
+                self.ctx
+                    .queue
+                    .push(InternalEvent::RequestRepositoryPathDiff {
+                        revision: self.revision,
+                        action,
+                        path,
+                    });
             }
             return Ok(EventState::consumed());
         } else if key_match(k, KeyAction::ClosePopup) || key_match(k, KeyAction::Quit) {
@@ -171,7 +174,7 @@ mod tests {
     }
 
     #[test]
-    fn enter_requests_path_limited_revision_diff() {
+    fn enter_requests_repository_path_diff() {
         let (c, q) = ctx();
         let mut p = ChangedPathsPopup::new(
             &c,
@@ -187,8 +190,11 @@ mod tests {
         assert!(matches!(q.pop(), Some(InternalEvent::ClosePopup)));
         assert!(matches!(
             q.pop(),
-            Some(InternalEvent::RequestRevisionDiff(7, Some(path)))
-                if path == "branches/x"
+            Some(InternalEvent::RequestRepositoryPathDiff {
+                revision: 7,
+                action: 'A',
+                path,
+            }) if path == "branches/x"
         ));
     }
 

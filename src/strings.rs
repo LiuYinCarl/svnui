@@ -80,6 +80,8 @@ pub struct Msg {
     pub unknown_author: &'static str,
     /// Log tab: my-commits title suffix while older batches prefetch
     pub loading_older: &'static str,
+    /// Commit refused while a working-copy mutation / switch refresh runs
+    pub commit_busy: &'static str,
 }
 
 /// Title suffix for the log tab's "my commits" view.
@@ -127,4 +129,5 @@ pub const MSG: Msg = Msg {
     which_key_more: "… more",
     unknown_author: "Cannot determine the current SVN user yet — commit once or configure cached credentials",
     loading_older: "loading older…",
+    commit_busy: "A branch switch or its info refresh is still running — wait before committing",
 };

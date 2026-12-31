@@ -17,8 +17,8 @@ use std::cell::RefCell;
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
 /// One queued working-copy mutation, executed by the mutation worker.
@@ -39,12 +39,33 @@ const TARGETS_THRESHOLD: usize = 128;
 /// multi-working-copy sessions can run mutations concurrently, and one
 /// client's Ctrl+x must never kill another client's svn process.
 #[derive(Default)]
-struct CancelState {
+struct CancelInner {
     /// PID of the svn process running for this client's mutation (0 = none).
-    pid: AtomicU32,
+    pid: u32,
+    /// Only update/switch/cleanup may be interrupted; commit and friends
+    /// must never receive the signal even if a queued cancellable job's
+    /// confirmation is stale.
+    cancellable: bool,
     /// Set by `Svn::cancel`; the mutation runner turns the killed child into
     /// a clean "operation cancelled" error instead of a generic svn failure.
-    requested: AtomicBool,
+    requested: bool,
+}
+
+/// Cancellation state shared by one `Svn` client (and its clones). The
+/// mutex makes checking `cancellable`, reading the PID and recording the
+/// request atomic with respect to the mutation worker starting/ending a
+/// job.
+#[derive(Default)]
+struct CancelState {
+    inner: Mutex<CancelInner>,
+}
+
+impl CancelState {
+    fn lock(&self) -> MutexGuard<'_, CancelInner> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
 }
 
 thread_local! {
@@ -189,8 +210,10 @@ pub enum AsyncSvnNotification {
         before_rev: u64,
         result: Result<Vec<LogEntry>, String>,
     },
-    /// `svn diff` of the whole working copy, saved as a patch file
-    CreatePatch(Result<String, String>),
+    /// `svn diff` of the whole working copy, saved as a patch file.
+    /// Raw bytes: non-UTF-8 file content in the diff must survive a save +
+    /// apply round-trip unchanged.
+    CreatePatch(Result<Vec<u8>, String>),
     /// `svn patch <file>` applied to the working copy
     ApplyPatch(Result<String, String>),
 }
@@ -310,14 +333,42 @@ impl Svn {
         F: FnOnce() -> AsyncSvnNotification + Send + 'static,
         E: FnOnce(String) -> AsyncSvnNotification + Send + Clone + 'static,
     {
+        self.spawn_mutating_with_cancel(f, on_err, false);
+    }
+
+    /// Mutation job that may be stopped by `Svn::cancel` (update/switch/
+    /// cleanup only).
+    fn spawn_mutating_cancellable<F, E>(&self, f: F, on_err: E)
+    where
+        F: FnOnce() -> AsyncSvnNotification + Send + 'static,
+        E: FnOnce(String) -> AsyncSvnNotification + Send + Clone + 'static,
+    {
+        self.spawn_mutating_with_cancel(f, on_err, true);
+    }
+
+    fn spawn_mutating_with_cancel<F, E>(&self, f: F, on_err: E, cancellable: bool)
+    where
+        F: FnOnce() -> AsyncSvnNotification + Send + 'static,
+        E: FnOnce(String) -> AsyncSvnNotification + Send + Clone + 'static,
+    {
         let tx = self.tx.clone();
         let cancel = self.cancel.clone();
         let job: MutationJob = Box::new(move || {
-            cancel.requested.store(false, Ordering::SeqCst);
+            {
+                let mut inner = cancel.lock();
+                inner.pid = 0;
+                inner.requested = false;
+                inner.cancellable = cancellable;
+            }
             CANCEL_STATE.with(|state| *state.borrow_mut() = Some(cancel.clone()));
             Self::execute(f, on_err, &tx);
-            cancel.pid.store(0, Ordering::SeqCst);
             CANCEL_STATE.with(|state| *state.borrow_mut() = None);
+            {
+                let mut inner = cancel.lock();
+                inner.pid = 0;
+                inner.requested = false;
+                inner.cancellable = false;
+            }
         });
         match self.mutation_queue.send(job) {
             Ok(()) => {}
@@ -562,17 +613,32 @@ impl Svn {
         let err_path = path.clone();
         self.spawn(
             move || {
-                let pegged = Self::peg(&path);
-                // saturating like log_more: before_rev 0/1 mean "0:0"
-                let range = format!("{}:0", before_rev.saturating_sub(1));
-                let limit = limit.to_string();
-                let mut args = vec!["log", "-v", "-r", &range, "-l", &limit];
-                if stop_on_copy {
-                    args.push("--stop-on-copy");
-                }
-                args.push("--");
-                args.push(&pegged);
-                let result = Self::run_in(&cwd, &args).map(|out| parser::parse_log(&out));
+                let result = if before_rev <= 1 || limit == 0 {
+                    Ok(Vec::new())
+                } else {
+                    let pegged = Self::peg(&path);
+                    // Start at the already-loaded oldest revision (not
+                    // before_rev - 1): with --stop-on-copy, a range that
+                    // starts below a copy point no longer sees the copy and
+                    // walks into the source history. Asking for limit + 1
+                    // includes the boundary duplicate, which is filtered
+                    // out below; an otherwise-empty page therefore means
+                    // the real end of history.
+                    let range = format!("{before_rev}:0");
+                    let ask = (limit + 1).to_string();
+                    let mut args = vec!["log", "-v", "-r", &range, "-l", &ask];
+                    if stop_on_copy {
+                        args.push("--stop-on-copy");
+                    }
+                    args.push("--");
+                    args.push(&pegged);
+                    Self::run_in(&cwd, &args).map(|out| {
+                        let mut entries = parser::parse_log(&out);
+                        entries.retain(|e| e.revision < before_rev);
+                        entries.truncate(limit);
+                        entries
+                    })
+                };
                 AsyncSvnNotification::FileLogAppend {
                     path,
                     before_rev,
@@ -887,6 +953,38 @@ impl Svn {
         );
     }
 
+    /// Diff of one revision limited to a repository-root-relative changed
+    /// path from `svn log -v`. Resolving via `^/path@peg` works from a
+    /// branch/subdirectory working copy; deleted paths use the revision
+    /// just before deletion as their peg so svn can locate them.
+    pub fn revision_diff_repo(&self, revision: u64, action: char, path: &str, req: Option<u64>) {
+        let cwd = self.cwd.clone();
+        let path = path.trim_start_matches('/').to_string();
+        self.spawn(
+            move || {
+                let peg = if action == 'D' {
+                    revision.saturating_sub(1).max(1)
+                } else {
+                    revision
+                };
+                let target = format!("^/{path}@{peg}");
+                let rev = revision.to_string();
+                let result = Self::run_in(&cwd, &["diff", "-c", &rev, "--", &target])
+                    .map(|t| parse_diff_content(&t));
+                AsyncSvnNotification::RevisionDiff {
+                    revision,
+                    req,
+                    result,
+                }
+            },
+            move |e| AsyncSvnNotification::RevisionDiff {
+                revision,
+                req,
+                result: Err(e),
+            },
+        );
+    }
+
     /// Combined diff of the revisions `from..=to` (`svn diff -r from-1:to`).
     pub fn range_diff(&self, from: u64, to: u64, req: Option<u64>) {
         let cwd = self.cwd.clone();
@@ -989,19 +1087,62 @@ impl Svn {
     }
 
     pub fn revert(&self, paths: &[String]) {
+        self.revert_targets(paths, &[]);
+    }
+
+    /// Revert `paths`; only the subset listed in `recursive` is reverted
+    /// with `-R` (scheduled add/delete/replace and missing directories).
+    /// Everything else uses `--depth empty`, so reverting a directory's own
+    /// property change does not discard modifications to unselected or
+    /// `.svnignore`-hidden children.
+    pub fn revert_targets(&self, paths: &[String], recursive: &[String]) {
         let cwd = self.cwd.clone();
         let paths = paths.to_vec();
+        let recursive = recursive.to_vec();
         self.spawn_mutating(
             move || {
-                let result = if paths.len() > TARGETS_THRESHOLD {
-                    Self::run_with_targets(&cwd, &["revert", "-R"], &paths)
-                } else {
-                    let mut args: Vec<String> = vec!["revert".into(), "-R".into(), "--".into()];
-                    args.extend(paths.iter().map(|p| Self::peg(p)));
-                    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-                    Self::run_in(&cwd, &arg_refs)
-                }
-                .map(|_| paths.clone());
+                let rec_set: std::collections::HashSet<&str> =
+                    recursive.iter().map(String::as_str).collect();
+                let covered = |p: &str| {
+                    let mut cur = p;
+                    while let Some((parent, _)) = cur.rsplit_once('/') {
+                        if rec_set.contains(parent) {
+                            return true;
+                        }
+                        cur = parent;
+                    }
+                    false
+                };
+                let rec_paths: Vec<String> = paths
+                    .iter()
+                    .filter(|p| rec_set.contains(p.as_str()))
+                    .cloned()
+                    .collect();
+                let flat_paths: Vec<String> = paths
+                    .iter()
+                    .filter(|p| !rec_set.contains(p.as_str()) && !covered(p))
+                    .cloned()
+                    .collect();
+
+                let run_group = |base: &[&str], group: &[String]| -> Result<(), String> {
+                    if group.is_empty() {
+                        return Ok(());
+                    }
+                    let out = if group.len() > TARGETS_THRESHOLD {
+                        Self::run_with_targets(&cwd, base, group)
+                    } else {
+                        let mut args: Vec<String> = base.iter().map(|s| (*s).to_string()).collect();
+                        args.push("--".into());
+                        args.extend(group.iter().map(|p| Self::peg(p)));
+                        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+                        Self::run_in(&cwd, &arg_refs)
+                    };
+                    out.map(|_| ())
+                };
+
+                let result = run_group(&["revert", "-R"], &rec_paths)
+                    .and_then(|_| run_group(&["revert", "--depth", "empty"], &flat_paths))
+                    .map(|_| paths.clone());
                 AsyncSvnNotification::Revert(result)
             },
             |e| AsyncSvnNotification::Revert(Err(e)),
@@ -1035,7 +1176,7 @@ impl Svn {
 
     pub fn update(&self) {
         let cwd = self.cwd.clone();
-        self.spawn_mutating(
+        self.spawn_mutating_cancellable(
             move || {
                 let result = Self::run_in(&cwd, &["update"]);
                 AsyncSvnNotification::Update(result)
@@ -1065,7 +1206,7 @@ impl Svn {
         // an empty root (old svn without "Working Copy Root Path") means
         // "no target", not "target the empty path"
         let root = root.filter(|r| !r.is_empty()).map(str::to_string);
-        self.spawn_mutating(
+        self.spawn_mutating_cancellable(
             move || {
                 // no output on success (verified on svn 1.14.5), so the
                 // notification carries no text; the peg keeps a root path
@@ -1137,7 +1278,7 @@ impl Svn {
 
     pub fn update_to_revision(&self, revision: u64) {
         let cwd = self.cwd.clone();
-        self.spawn_mutating(
+        self.spawn_mutating_cancellable(
             move || {
                 let result = Self::run_in(&cwd, &["update", "-r", &revision.to_string()]);
                 AsyncSvnNotification::UpdateToRevision(result)
@@ -1199,7 +1340,7 @@ impl Svn {
     pub fn switch(&self, target: &str) {
         let cwd = self.cwd.clone();
         let target = target.to_string();
-        self.spawn_mutating(
+        self.spawn_mutating_cancellable(
             move || {
                 let result = Self::run_in(&cwd, &["switch", "--accept", "postpone", "--", &target])
                     .map(|_| target.clone());
@@ -1223,12 +1364,13 @@ impl Svn {
     }
 
     /// `svn diff` over the whole working copy (for saving as a patch file).
-    /// An empty result means there are no local (versioned) changes.
+    /// An empty result means there are no local (versioned) changes. Raw
+    /// bytes keep non-UTF-8 content intact for `svn patch` later.
     pub fn create_patch(&self) {
         let cwd = self.cwd.clone();
         self.spawn(
             move || {
-                let result = Self::run_in(&cwd, &["diff"]);
+                let result = Self::run_in_raw(&cwd, &["diff"]);
                 AsyncSvnNotification::CreatePatch(result)
             },
             |e| AsyncSvnNotification::CreatePatch(Err(e)),
@@ -1348,12 +1490,15 @@ impl Svn {
     /// operations keep running. Returns false when nothing is running (for
     /// example a queued but not-yet-started job).
     pub fn cancel(&self) -> bool {
-        let pid = self.cancel.pid.load(Ordering::SeqCst);
-        if pid == 0 {
+        let mut inner = self.cancel.lock();
+        if !inner.cancellable || inner.pid == 0 {
             return false;
         }
-        self.cancel.requested.store(true, Ordering::SeqCst);
-        let pid = pid.to_string();
+        inner.requested = true;
+        let pid = inner.pid.to_string();
+        // Keep the lock until the signal is sent: the mutation worker must
+        // not be able to replace the PID with a non-cancellable job's
+        // process in between.
         #[cfg(unix)]
         {
             let _ = Command::new("kill")
@@ -1401,24 +1546,24 @@ impl Svn {
             .args(args)
             .current_dir(cwd);
         let cancel_state = CANCEL_STATE.with(|state| state.borrow().clone());
-        if let Some(state) = &cancel_state
-            && state.requested.load(Ordering::SeqCst)
-        {
-            return Err("operation cancelled".to_string());
-        }
         let out = if let Some(state) = &cancel_state {
-            if state.requested.load(Ordering::SeqCst) {
-                return Err("operation cancelled".to_string());
-            }
-            match command
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-            {
+            let spawned = {
+                let mut inner = state.lock();
+                if inner.requested {
+                    return Err("operation cancelled".to_string());
+                }
+                command
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .inspect(|child| {
+                        inner.pid = child.id();
+                    })
+            };
+            match spawned {
                 Ok(child) => {
-                    state.pid.store(child.id(), Ordering::SeqCst);
                     let result = child.wait_with_output();
-                    state.pid.store(0, Ordering::SeqCst);
+                    state.lock().pid = 0;
                     result
                 }
                 Err(e) => Err(e),
@@ -1429,7 +1574,7 @@ impl Svn {
         let ms = started.elapsed().as_millis();
         if cancel_state
             .as_ref()
-            .is_some_and(|state| state.requested.load(Ordering::SeqCst))
+            .is_some_and(|state| state.lock().requested)
         {
             crate::diag::log_line(&format!("svn {op} cancelled {ms}ms cwd={}", cwd.display()));
             return Err("operation cancelled".to_string());
@@ -1650,6 +1795,24 @@ mod tests {
         let Some(repo) = TestRepo::new() else { return };
         let (tx, _rx) = unbounded();
         let c = Svn::new(repo.wc.clone(), tx);
+        assert!(!c.cancel());
+    }
+
+    #[test]
+    fn cancel_refuses_a_non_cancellable_job() {
+        let (tx, _rx) = unbounded();
+        let c = Svn::new(PathBuf::from("."), tx);
+        {
+            let mut inner = c.cancel.lock();
+            inner.pid = u32::MAX; // nonexistent: must not be signalled
+            inner.cancellable = false;
+        }
+        assert!(!c.cancel());
+        {
+            let mut inner = c.cancel.lock();
+            inner.pid = 0;
+            inner.cancellable = true;
+        }
         assert!(!c.cancel());
     }
 
@@ -2183,6 +2346,48 @@ mod tests {
         }
     }
 
+    /// Reverting a directory's own property change must not revert child
+    /// file modifications that were not selected; missing/deleted dirs
+    /// still use recursive revert to restore their tree.
+    #[test]
+    fn revert_targets_preserves_unselected_dir_children() {
+        let Some(repo) = TestRepo::new() else { return };
+        test_support::write_file(&repo.wc.join("dir/a.txt"), "a\n");
+        test_support::write_file(&repo.wc.join("dir/b.txt"), "b\n");
+        repo.svn(&["add", "dir"]);
+        repo.svn(&["commit", "-m", "add dir"]);
+        test_support::write_file(&repo.wc.join("dir/a.txt"), "a-edit\n");
+        test_support::write_file(&repo.wc.join("dir/b.txt"), "b-edit\n");
+        repo.svn(&["propset", "review", "yes", "dir"]);
+
+        let (tx, rx) = unbounded();
+        let c = Svn::new(repo.wc.clone(), tx);
+        c.revert_targets(&["dir".to_string()], &[]);
+        assert!(matches!(recv(&rx), AsyncSvnNotification::Revert(Ok(_))));
+        assert_eq!(
+            std::fs::read_to_string(repo.wc.join("dir/a.txt")).unwrap(),
+            "a-edit\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.wc.join("dir/b.txt")).unwrap(),
+            "b-edit\n"
+        );
+        assert!(!repo.svn(&["proplist", "dir"]).contains("review"));
+
+        // missing directory restore needs recursion
+        std::fs::remove_dir_all(repo.wc.join("dir")).unwrap();
+        c.revert_targets(&["dir".to_string()], &["dir".to_string()]);
+        assert!(matches!(recv(&rx), AsyncSvnNotification::Revert(Ok(_))));
+        assert_eq!(
+            std::fs::read_to_string(repo.wc.join("dir/a.txt")).unwrap(),
+            "a\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.wc.join("dir/b.txt")).unwrap(),
+            "b\n"
+        );
+    }
+
     #[test]
     fn file_log_more_pages_older_revisions_of_one_file() {
         let Some(repo) = TestRepo::new() else { return };
@@ -2219,11 +2424,8 @@ mod tests {
         }
     }
 
-    /// Below r2 there is nothing: `svn log -r 0:0 -- <path>` fails with
-    /// E195012 instead of returning an empty page (unlike the repo-wide
-    /// `log_more`, which yields an empty result). The popup never asks
-    /// that low (`oldest > 1` guard) and treats E195012 as end of
-    /// history.
+    /// Below r2 there is nothing: an empty page is the normal end of
+    /// history (no error popup, no retry).
     #[test]
     fn file_log_more_below_revision_two_is_end_of_history() {
         let Some(repo) = TestRepo::new() else { return };
@@ -2233,11 +2435,44 @@ mod tests {
             c.file_log_more("Cargo.toml", before_rev, 50);
             match recv(&rx) {
                 AsyncSvnNotification::FileLogAppend { result, .. } => {
-                    let err = result.expect_err("expected E195012");
-                    assert!(err.contains("E195012"), "{err}");
+                    let entries = result.expect("end of history is an empty page");
+                    assert!(entries.is_empty(), "{entries:?}");
                 }
                 other => panic!("unexpected: {other:?}"),
             }
+        }
+    }
+
+    /// With `--stop-on-copy`, paging over a copied file must not cross the
+    /// copy point and expose the source file's older revisions.
+    #[test]
+    fn file_log_more_stop_on_copy_stays_at_branch_point() {
+        let Some(repo) = TestRepo::new() else { return };
+        test_support::write_file(&repo.wc.join("src/main.rs"), "fn main() { v2 }\n");
+        repo.svn(&["commit", "-m", "change source"]);
+        repo.svn(&["copy", "src/main.rs", "copied.txt"]);
+        repo.svn(&["commit", "-m", "copy file"]);
+        let (tx, rx) = unbounded();
+        let c = Svn::new(repo.wc.clone(), tx);
+        c.file_log_opts("copied.txt", 50, true);
+        let oldest = match recv(&rx) {
+            AsyncSvnNotification::FileLog {
+                result: Ok(entries),
+                ..
+            } => {
+                assert_eq!(entries.len(), 1, "{entries:?}");
+                assert_eq!(entries[0].revision, 3);
+                entries[0].revision
+            }
+            other => panic!("unexpected: {other:?}"),
+        };
+        c.file_log_more_opts("copied.txt", oldest, 50, true);
+        match recv(&rx) {
+            AsyncSvnNotification::FileLogAppend {
+                result: Ok(entries),
+                ..
+            } => assert!(entries.is_empty(), "crossed copy point: {entries:?}"),
+            other => panic!("unexpected: {other:?}"),
         }
     }
 
@@ -2586,6 +2821,64 @@ mod tests {
         }
     }
 
+    /// A changed path from `svn log -v` is repository-root-relative. In a
+    /// working copy checked out from a branch subdirectory (`^/trunk`),
+    /// `trunk/a.txt` must resolve to the branch's `a.txt`, not to a local
+    /// nested `trunk/a.txt` or fail with E155010.
+    #[test]
+    fn revision_diff_repo_path_resolves_from_branch_checkout() {
+        let Some(repo) = TestRepo::new() else { return };
+        let url = format!("file://{}", repo.repo.display());
+        let wc2 = repo.repo.with_file_name("wc2");
+        let _ = std::fs::remove_dir_all(&wc2);
+        test_support::svn(
+            &repo.repo,
+            &["mkdir", "-m", "layout", &format!("{url}/trunk")],
+        );
+        test_support::svn(
+            &repo.repo,
+            &["checkout", &format!("{url}/trunk"), wc2.to_str().unwrap()],
+        );
+        test_support::write_file(&wc2.join("a.txt"), "old first\n");
+        test_support::write_file(&wc2.join("trunk/a.txt"), "old nested\n");
+        test_support::svn(&wc2, &["add", "a.txt", "trunk"]);
+        test_support::svn(&wc2, &["commit", "-m", "add files"]);
+        test_support::write_file(&wc2.join("a.txt"), "new first\n");
+        test_support::write_file(&wc2.join("trunk/a.txt"), "new nested\n");
+        test_support::svn(&wc2, &["commit", "-m", "modify both"]);
+
+        let (tx, rx) = unbounded();
+        let c = Svn::new(wc2.clone(), tx);
+        c.revision_diff_repo(4, 'M', "trunk/a.txt", None);
+        match recv(&rx) {
+            AsyncSvnNotification::RevisionDiff {
+                result: Ok(diff), ..
+            } => {
+                let text = diff_text(&diff);
+                assert!(text.contains("old first"), "{text}");
+                assert!(text.contains("new first"), "{text}");
+                assert!(!text.contains("nested"), "{text}");
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        // deleted changed path: peg must be the pre-deletion revision
+        std::fs::remove_file(wc2.join("a.txt")).unwrap();
+        test_support::svn(&wc2, &["rm", "a.txt"]);
+        test_support::svn(&wc2, &["commit", "-m", "delete a"]);
+        c.revision_diff_repo(5, 'D', "trunk/a.txt", None);
+        match recv(&rx) {
+            AsyncSvnNotification::RevisionDiff {
+                result: Ok(diff), ..
+            } => {
+                let text = diff_text(&diff);
+                assert!(text.contains("-new first"), "{text}");
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&wc2);
+    }
+
     #[test]
     fn revision_diff_with_at_sign_path_is_pegged() {
         let Some(repo) = TestRepo::new() else { return };
@@ -2634,7 +2927,7 @@ mod tests {
         c.create_patch();
         match recv(&rx) {
             AsyncSvnNotification::CreatePatch(Ok(diff)) => {
-                assert!(diff.trim().is_empty(), "{diff}");
+                assert!(diff.iter().all(u8::is_ascii_whitespace), "{diff:?}");
             }
             other => panic!("unexpected: {other:?}"),
         }
@@ -2643,11 +2936,38 @@ mod tests {
         c.create_patch();
         match recv(&rx) {
             AsyncSvnNotification::CreatePatch(Ok(diff)) => {
+                let diff = String::from_utf8_lossy(&diff);
                 assert!(diff.contains("Index: Cargo.toml"), "{diff}");
                 assert!(diff.contains("+version = 42"), "{diff}");
             }
             other => panic!("unexpected: {other:?}"),
         }
+    }
+
+    #[test]
+    fn create_patch_preserves_non_utf8_bytes() {
+        let Some(repo) = TestRepo::new() else { return };
+        let path = repo.wc.join("Cargo.toml");
+        std::fs::write(&path, b"version = 1\ncaf\xe9\n").unwrap();
+        let (tx, rx) = unbounded();
+        let c = Svn::new(repo.wc.clone(), tx);
+        c.create_patch();
+        let diff = match recv(&rx) {
+            AsyncSvnNotification::CreatePatch(Ok(diff)) => diff,
+            other => panic!("unexpected: {other:?}"),
+        };
+        assert!(diff.windows(5).any(|w| w == b"caf\xe9\n"), "{diff:?}");
+        assert!(!diff.windows(3).any(|w| w == b"\xef\xbf\xbd"), "{diff:?}");
+
+        // saving the raw diff and applying it back must preserve the byte
+        let patch_file = repo.repo.with_file_name("svnui-non-utf8.patch");
+        std::fs::write(&patch_file, &diff).unwrap();
+        repo.svn(&["revert", "-R", "Cargo.toml"]);
+        let (tx, rx) = unbounded();
+        Svn::new(repo.wc.clone(), tx).apply_patch(&patch_file);
+        assert!(matches!(recv(&rx), AsyncSvnNotification::ApplyPatch(Ok(_))));
+        assert_eq!(std::fs::read(&path).unwrap(), b"version = 1\ncaf\xe9\n");
+        let _ = std::fs::remove_file(&patch_file);
     }
 
     #[test]

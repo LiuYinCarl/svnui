@@ -22,6 +22,14 @@ pub enum DiffSource {
     File(String),
     /// A revision diff, optionally limited to one file (`svn diff -c`)
     Revision(u64, Option<String>),
+    /// A revision diff limited to a repository-root-relative changed path
+    /// chosen from `svn log -v` (`p`); `^/path@peg` resolves correctly even
+    /// when the working copy is a branch/subdirectory checkout.
+    RepositoryRevision {
+        revision: u64,
+        action: char,
+        path: String,
+    },
     /// Combined diff of revisions `from..=to` (`svn diff -r`)
     Range(u64, u64),
     /// A patch file shown as a diff (re-read from disk)
@@ -51,9 +59,31 @@ impl DiffPopup {
     fn blob_target(&self) -> Option<(String, Option<u64>)> {
         match self.source.as_ref()? {
             DiffSource::File(path) => Some((path.clone(), None)),
-            DiffSource::Revision(rev, Some(path)) => Some((path.clone(), Some(*rev))),
+            // Even a path-scoped revision diff may have been opened from a
+            // directory's history, producing multiple `Index:` sections;
+            // prefer the section under the cursor over the directory target.
+            DiffSource::Revision(rev, Some(path)) => Some((
+                self.view
+                    .file_at(self.view.tv.scroll.get())
+                    .unwrap_or_else(|| path.clone()),
+                Some(*rev),
+            )),
             DiffSource::Revision(rev, None) => {
                 Some((self.view.file_at(self.view.tv.scroll.get())?, Some(*rev)))
+            }
+            DiffSource::RepositoryRevision {
+                revision, action, ..
+            } => {
+                // Use the `Index:` section under the cursor: svn renders
+                // caret-target diffs with vcs-relative paths, and even a
+                // changed directory expands into multiple file sections.
+                let path = self.view.file_at(self.view.tv.scroll.get())?;
+                let rev = if *action == 'D' {
+                    revision.saturating_sub(1).max(1)
+                } else {
+                    *revision
+                };
+                Some((path, Some(rev)))
             }
             // the range's newest revision is the state the diff leads to
             DiffSource::Range(_, to) => {
@@ -247,6 +277,34 @@ Index: dir/b.txt
         let (mut p, q) = popup(TWO_FILES);
         p.source = Some(DiffSource::Revision(7, Some("a.txt".into())));
         assert_eq!(request(&mut p, &q), Some(("a.txt".into(), Some(7))));
+
+        // directory-scoped revision diff: multi-file content must resolve
+        // to the `Index:` section under the cursor, never the directory path
+        let (mut p, q) = popup(TWO_FILES);
+        p.source = Some(DiffSource::Revision(7, Some("src".into())));
+        assert_eq!(request(&mut p, &q), Some(("a.txt".into(), Some(7))));
+        p.view.tv.scroll.set(6);
+        assert_eq!(request(&mut p, &q), Some(("dir/b.txt".into(), Some(7))));
+
+        // repository-root-relative changed path selected from a log entry
+        let (mut p, q) = popup(TWO_FILES);
+        p.source = Some(DiffSource::RepositoryRevision {
+            revision: 7,
+            action: 'M',
+            path: "trunk/src".into(),
+        });
+        assert_eq!(request(&mut p, &q), Some(("a.txt".into(), Some(7))));
+        p.view.tv.scroll.set(6);
+        assert_eq!(request(&mut p, &q), Some(("dir/b.txt".into(), Some(7))));
+
+        // deleted changed path: whole-file view uses the pre-deletion revision
+        let (mut p, q) = popup(TWO_FILES);
+        p.source = Some(DiffSource::RepositoryRevision {
+            revision: 7,
+            action: 'D',
+            path: "trunk/a.txt".into(),
+        });
+        assert_eq!(request(&mut p, &q), Some(("a.txt".into(), Some(6))));
 
         // whole-revision diff: the section under the cursor
         let (mut p, q) = popup(TWO_FILES);

@@ -302,6 +302,17 @@ pub struct App {
     /// while this is non-zero so an in-flight commit/update is not killed
     /// by process exit mid-transaction.
     pending_mutations: usize,
+    /// Labels/ids of mutations waiting behind the currently running one.
+    /// The running label stays in `operation`/`operation_id`, so Ctrl+x
+    /// cannot mistake a queued cleanup for the active commit and a stale
+    /// cancel confirmation cannot hit a later job.
+    mutation_queue: std::collections::VecDeque<(u64, String)>,
+    /// Id of the currently running mutation
+    operation_id: Option<u64>,
+    next_mutation_id: u64,
+    /// A switch succeeded / was queued and its post-switch `svn info` (the
+    /// cache commit confirmations display) has not arrived yet.
+    switching_until_info: bool,
     /// FIFO of `svn add` batches in flight (mutations run serialized, so
     /// notifications arrive in issue order); a failed add un-stages its
     /// paths so they cannot poison the next commit
@@ -368,6 +379,10 @@ impl App {
             mine_request_id: None,
             mine_append_id: None,
             pending_mutations: 0,
+            mutation_queue: std::collections::VecDeque::new(),
+            operation_id: None,
+            next_mutation_id: 1,
+            switching_until_info: false,
             pending_adds: std::collections::VecDeque::new(),
             pending_removes: std::collections::VecDeque::new(),
             update_preview_pending: false,
@@ -539,6 +554,13 @@ impl App {
             DiffSource::Revision(rev, path) => {
                 self.svn.revision_diff(*rev, path.as_deref(), Some(id))
             }
+            DiffSource::RepositoryRevision {
+                revision,
+                action,
+                path,
+            } => self
+                .svn
+                .revision_diff_repo(*revision, *action, path, Some(id)),
             DiffSource::Range(from, to) => self.svn.range_diff(*from, *to, Some(id)),
             // patches and whole-file views never reach this path (see
             // `RefreshDiff`, which re-reads them directly)
@@ -808,9 +830,25 @@ impl App {
     /// separately from read-only requests so quitting can be deferred
     /// while a commit/update is in flight.
     fn begin_mutation(&mut self, label: &str) {
+        let id = self.next_mutation_id;
+        self.next_mutation_id = self.next_mutation_id.saturating_add(1);
         self.pending_mutations = self.pending_mutations.saturating_add(1);
         self.pending += 1;
-        self.operation = Some((label.to_string(), Instant::now()));
+        if self.operation.is_none() || self.pending_mutations == 1 {
+            self.operation = Some((label.to_string(), Instant::now()));
+            self.operation_id = Some(id);
+        } else {
+            self.mutation_queue.push_back((id, label.to_string()));
+        }
+    }
+
+    /// A commit cannot safely be queued while a branch switch is pending,
+    /// running, or waiting for its post-switch `svn info` refresh: it would
+    /// execute on the new branch while the confirmation still shows the old
+    /// one. Other queued mutations (e.g. auto-add before commit) are safe
+    /// because the mutation worker runs them in issue order.
+    fn commit_is_blocked(&self) -> bool {
+        self.switching_until_info
     }
 
     /// `Ctrl+x`: cancel only operations that are safe to abort. Commits and
@@ -831,8 +869,12 @@ impl App {
             ));
             return;
         }
+        let Some(id) = self.operation_id else {
+            self.show_info("No cancellable operation is running".to_string());
+            return;
+        };
         self.queue
-            .push(InternalEvent::Confirm(ConfirmAction::CancelOperation));
+            .push(InternalEvent::Confirm(ConfirmAction::CancelOperation(id)));
     }
 
     // ----- queue events (pushed by components) -----
@@ -961,6 +1003,10 @@ impl App {
                 self.push_popup(Popup::changed_paths(&ctx, rev, paths));
             }
             InternalEvent::Confirm(action) => {
+                if matches!(action, ConfirmAction::Commit { .. }) && self.commit_is_blocked() {
+                    self.show_error(MSG.commit_busy.to_string());
+                    return;
+                }
                 let message = match &action {
                     ConfirmAction::Commit { message, paths } => {
                         if message.trim().is_empty() {
@@ -1006,7 +1052,7 @@ impl App {
                         MSG.cleanup_confirm,
                         self.working_copy_label()
                     ),
-                    ConfirmAction::CancelOperation => {
+                    ConfirmAction::CancelOperation(_) => {
                         let label = self
                             .operation
                             .as_ref()
@@ -1150,6 +1196,26 @@ impl App {
                 self.svn.revision_diff(rev, path.as_deref(), Some(id));
                 self.pending += 1;
             }
+            InternalEvent::RequestRepositoryPathDiff {
+                revision,
+                action,
+                path,
+            } => {
+                if self.pending_fullscreen.is_some() {
+                    return;
+                }
+                let id = self.next_req_id;
+                self.next_req_id += 1;
+                let source = DiffSource::RepositoryRevision {
+                    revision,
+                    action,
+                    path: path.clone(),
+                };
+                self.pending_fullscreen = Some((id, source));
+                self.svn
+                    .revision_diff_repo(revision, action, &path, Some(id));
+                self.pending += 1;
+            }
             InternalEvent::RequestRangeDiff(revs) => {
                 // single in-flight fullscreen slot (see RequestFileDiff)
                 if self.pending_fullscreen.is_some() {
@@ -1288,6 +1354,10 @@ impl App {
     fn perform_confirmed(&mut self, action: ConfirmAction) {
         match action {
             ConfirmAction::Commit { message, mut paths } => {
+                if self.commit_is_blocked() {
+                    self.show_error(MSG.commit_busy.to_string());
+                    return;
+                }
                 let from_staged = paths.is_empty();
                 if from_staged {
                     paths = self.status.tree.staged.iter().cloned().collect();
@@ -1312,7 +1382,8 @@ impl App {
                 self.begin_mutation("svn commit");
             }
             ConfirmAction::Revert(paths) => {
-                self.svn.revert(&paths);
+                let recursive = self.status.tree.revert_recursive_paths(&paths);
+                self.svn.revert_targets(&paths, &recursive);
                 self.begin_mutation("svn revert");
             }
             ConfirmAction::Update => {
@@ -1328,14 +1399,26 @@ impl App {
                 self.svn.cleanup(root);
                 self.begin_mutation("svn cleanup");
             }
-            ConfirmAction::CancelOperation => {
-                if self.svn.cancel() {
+            ConfirmAction::CancelOperation(id) => {
+                // Re-check at execution time: the job may have finished (or
+                // been replaced) while the confirmation popup was open, so
+                // a stale confirmation must not signal a later commit.
+                let cancellable = self.operation_id == Some(id)
+                    && self.pending_mutations > 0
+                    && self
+                        .operation
+                        .as_ref()
+                        .is_some_and(|(label, _)| is_cancellable_label(label));
+                if !cancellable {
+                    self.show_info("The operation already finished".to_string());
+                } else if self.svn.cancel() {
                     self.show_info("Cancelling the running operation...".to_string());
                 } else {
                     self.show_info("The operation already finished".to_string());
                 }
             }
             ConfirmAction::Switch(target) => {
+                self.switching_until_info = true;
                 self.svn.switch(&target);
                 self.begin_mutation("svn switch");
             }
@@ -1361,8 +1444,8 @@ impl App {
     /// Save a whole-working-copy diff as a timestamped patch file. This is
     /// a snapshot: the working copy is left untouched. An empty diff (clean
     /// working copy) only shows an info message — no file is written.
-    fn save_patch(&mut self, diff: &str) {
-        if diff.trim().is_empty() {
+    fn save_patch(&mut self, diff: &[u8]) {
+        if diff.iter().all(u8::is_ascii_whitespace) {
             self.show_info(MSG.patch_nothing_to_save.to_string());
             return;
         }
@@ -1445,6 +1528,11 @@ impl App {
             self.pending_mutations = self.pending_mutations.saturating_sub(1);
             if self.pending_mutations == 0 {
                 self.operation = None;
+                self.operation_id = None;
+                self.mutation_queue.clear();
+            } else if let Some((id, label)) = self.mutation_queue.pop_front() {
+                self.operation = Some((label, Instant::now()));
+                self.operation_id = Some(id);
             }
         }
         match notif {
@@ -1865,41 +1953,71 @@ impl App {
                 result,
             } => match result {
                 Ok(prepared) => {
-                    if let Some((DiffSource::Revision(r, path), reload)) =
-                        self.take_pending_fullscreen(req)
-                    {
-                        // commit info: for file-scoped diffs prefer the open
-                        // file-history popup; else the loaded log when it
-                        // happens to list the revision
-                        let entry = path
-                            .as_deref()
-                            .and_then(|p| {
-                                self.popups.iter().find_map(|pp| match pp {
-                                    Popup::FileLog(fl) if fl.path == p => {
-                                        fl.entries.iter().find(|e| e.revision == r)
-                                    }
-                                    _ => None,
-                                })
-                            })
-                            .or_else(|| self.log.entries.iter().find(|e| e.revision == r));
-                        let header = entry.map(diff_view::revision_header).unwrap_or_default();
-                        let title = match &path {
-                            Some(p) => format!("Diff r{r}: {p}"),
-                            None => format!("Diff r{r}"),
-                        };
-                        self.deliver_diff(
-                            reload,
-                            DiffSource::Revision(r, path),
-                            title,
-                            prepared,
-                            header,
-                        );
+                    if let Some((source, reload)) = self.take_pending_fullscreen(req) {
+                        match source {
+                            DiffSource::Revision(r, path) => {
+                                // commit info: for file-scoped diffs prefer the
+                                // open file-history popup; else the loaded log
+                                // when it happens to list the revision
+                                let entry = path
+                                    .as_deref()
+                                    .and_then(|p| {
+                                        self.popups.iter().find_map(|pp| match pp {
+                                            Popup::FileLog(fl) if fl.path == p => {
+                                                fl.entries.iter().find(|e| e.revision == r)
+                                            }
+                                            _ => None,
+                                        })
+                                    })
+                                    .or_else(|| self.log.entries.iter().find(|e| e.revision == r));
+                                let header =
+                                    entry.map(diff_view::revision_header).unwrap_or_default();
+                                let title = match &path {
+                                    Some(p) => format!("Diff r{r}: {p}"),
+                                    None => format!("Diff r{r}"),
+                                };
+                                self.deliver_diff(
+                                    reload,
+                                    DiffSource::Revision(r, path),
+                                    title,
+                                    prepared,
+                                    header,
+                                );
+                            }
+                            DiffSource::RepositoryRevision {
+                                revision: r,
+                                action,
+                                path,
+                            } => {
+                                let entry = self.log.entries.iter().find(|e| e.revision == r);
+                                let header =
+                                    entry.map(diff_view::revision_header).unwrap_or_default();
+                                let title = format!("Diff r{r}: {path}");
+                                self.deliver_diff(
+                                    reload,
+                                    DiffSource::RepositoryRevision {
+                                        revision: r,
+                                        action,
+                                        path,
+                                    },
+                                    title,
+                                    prepared,
+                                    header,
+                                );
+                            }
+                            other => {
+                                let _ = other;
+                            }
+                        }
                     }
                 }
                 Err(e) => {
                     // name the file for file-scoped diffs (file history)
                     let target = match self.take_pending_fullscreen(req) {
-                        Some((DiffSource::Revision(_, Some(p)), _)) => format!(" -- {p}"),
+                        Some((DiffSource::Revision(_, Some(p)), _))
+                        | Some((DiffSource::RepositoryRevision { path: p, .. }, _)) => {
+                            format!(" -- {p}")
+                        }
                         _ => String::new(),
                     };
                     self.show_error(format!("svn diff -c {revision}{target}: {e}"));
@@ -2016,14 +2134,21 @@ impl App {
                     // log tab is not visible — it would otherwise show the
                     // previous branch's revisions when opened
                     self.cancel_mine_log();
+                    self.switching_until_info = true;
                     self.svn.refresh_info();
                     self.svn.status();
                     self.svn.log(HISTORY_SCAN_LEN);
                     self.pending += 3;
                 }
-                Err(e) => self.show_error(format!("svn switch: {e}")),
+                Err(e) => {
+                    self.switching_until_info = false;
+                    self.show_error(format!("svn switch: {e}"));
+                }
             },
             AsyncSvnNotification::RefreshInfo(result) => {
+                // switch info refresh finished (successfully or not): stop
+                // blocking commits on a stale branch label
+                self.switching_until_info = false;
                 // non-fatal: the switch already reported success, and a
                 // transient `svn info` failure must not kill the app
                 if let Ok(info) = result {
@@ -3699,6 +3824,64 @@ mod tests {
     }
 
     #[test]
+    fn unstaged_child_of_added_dir_stays_out_of_commit_confirmation() {
+        let Some(repo) = TestRepo::new() else { return };
+        let (mut app, _rx) = app_with(&repo);
+        let mut dir = entry('A', "new");
+        dir.is_dir = true;
+        app.handle_async(AsyncSvnNotification::Status(
+            0,
+            Ok(vec![dir, entry('A', "new/a.txt"), entry('A', "new/b.txt")]),
+        ));
+        app.status
+            .tree
+            .set_staged(&["new".into(), "new/a.txt".into(), "new/b.txt".into()]);
+        app.status.tree.unset_staged(&["new/a.txt".to_string()]);
+        app.queue
+            .push(InternalEvent::Confirm(ConfirmAction::Commit {
+                message: "only b".into(),
+                paths: vec![],
+            }));
+        app.handle_queue_events();
+        let Some(Popup::Confirm(p)) = app.popups.last() else {
+            panic!("expected commit confirmation");
+        };
+        assert!(p.message.contains("new/b.txt"), "{}", p.message);
+        assert!(!p.message.contains("new/a.txt"), "{}", p.message);
+    }
+
+    #[test]
+    fn repository_path_diff_event_opens_and_reloads() {
+        let Some(repo) = TestRepo::new() else { return };
+        let (mut app, rx) = app_with(&repo);
+        test_support::write_file(&repo.wc.join("Cargo.toml"), "version = 2\n");
+        repo.svn(&["commit", "-m", "second"]);
+        app.queue.push(InternalEvent::RequestRepositoryPathDiff {
+            revision: 2,
+            action: 'M',
+            path: "Cargo.toml".into(),
+        });
+        app.handle_queue_events();
+        let n = recv(&rx);
+        assert!(matches!(
+            n,
+            AsyncSvnNotification::RevisionDiff { revision: 2, .. }
+        ));
+        app.handle_async(n);
+        let Some(Popup::Diff(p)) = app.popups.last() else {
+            panic!("expected diff popup");
+        };
+        assert_eq!(p.view.title, "Diff r2: Cargo.toml");
+        // F5 reloads through the repository-path source as well
+        app.queue.push(InternalEvent::RefreshDiff);
+        app.handle_queue_events();
+        assert!(matches!(
+            recv(&rx),
+            AsyncSvnNotification::RevisionDiff { revision: 2, .. }
+        ));
+    }
+
+    #[test]
     fn switch_flow_opens_picker_loads_targets_and_switches() {
         let Some(repo) = TestRepo::new() else { return };
         let (mut app, rx) = app_with(&repo);
@@ -3742,12 +3925,14 @@ mod tests {
         }
         app.popups.clear();
 
-        // confirming runs svn switch
+        // confirming runs svn switch and blocks commits until info refreshes
         app.perform_confirmed(ConfirmAction::Switch("^/branches/x".into()));
+        assert!(app.switching_until_info);
         assert!(matches!(recv(&rx), AsyncSvnNotification::Switch(_)));
 
         // success: info popup + status, log and branch-info refresh
         app.handle_async(AsyncSvnNotification::Switch(Ok("^/branches/x".into())));
+        assert!(app.switching_until_info);
         assert!(matches!(app.popups.last(), Some(Popup::Msg(m)) if !m.is_error));
         for _ in 0..3 {
             let m = recv(&rx);
@@ -3772,6 +3957,7 @@ mod tests {
         app.handle_async(AsyncSvnNotification::RefreshInfo(Ok(
             crate::svn::parser::parse_info("Relative URL: ^/branches/x\n"),
         )));
+        assert!(!app.switching_until_info);
         assert_eq!(app.svn_info.as_ref().unwrap().branch, "branches/x");
         app.popups.clear();
         app.handle_async(AsyncSvnNotification::RefreshInfo(Err("gone".into())));
@@ -3864,6 +4050,73 @@ mod tests {
     }
 
     #[test]
+    fn commit_is_blocked_during_switch_and_info_refresh() {
+        let Some(repo) = TestRepo::new() else { return };
+        let (mut app, _rx) = app_with(&repo);
+        app.svn_info = Some(test_info());
+        let commit = || ConfirmAction::Commit {
+            message: "msg".into(),
+            paths: vec!["Cargo.toml".into()],
+        };
+
+        // a switch whose post-switch svn info has not arrived yet blocks
+        // both the confirmation popup and direct execution
+        app.switching_until_info = true;
+        app.queue.push(InternalEvent::Confirm(commit()));
+        app.handle_queue_events();
+        assert!(
+            matches!(app.popups.last(), Some(Popup::Msg(m)) if m.message.contains(MSG.commit_busy))
+        );
+        app.popups.clear();
+        app.perform_confirmed(commit());
+        assert_eq!(app.pending_mutations, 0);
+        app.popups.clear();
+
+        // once the refresh completes the confirmation is allowed again
+        app.switching_until_info = false;
+        app.queue.push(InternalEvent::Confirm(commit()));
+        app.handle_queue_events();
+        assert!(matches!(app.popups.last(), Some(Popup::Confirm(_))));
+    }
+
+    #[test]
+    fn queued_cleanup_does_not_replace_running_commit_for_cancel() {
+        let Some(repo) = TestRepo::new() else { return };
+        let (mut app, _rx) = app_with(&repo);
+        app.begin_mutation("svn commit");
+        app.begin_mutation("svn cleanup");
+        assert_eq!(app.pending_mutations, 2);
+        assert_eq!(
+            app.operation.as_ref().map(|(l, _)| l.as_str()),
+            Some("svn commit"),
+            "queued cleanup must not overwrite the running commit label"
+        );
+        app.request_cancel_operation();
+        let Some(Popup::Msg(m)) = app.popups.last() else {
+            panic!("expected non-cancellable message");
+        };
+        assert!(
+            m.message.contains("cannot be cancelled safely"),
+            "{}",
+            m.message
+        );
+        assert!(
+            !app.popups.iter().any(|p| matches!(p, Popup::Confirm(_))),
+            "must not offer to cancel a commit"
+        );
+
+        // A stale cancel confirmation naming the queued job's id must not
+        // kill the running commit either.
+        app.popups.clear();
+        app.perform_confirmed(ConfirmAction::CancelOperation(2));
+        let Some(Popup::Msg(m)) = app.popups.last() else {
+            panic!("expected stale-cancel rejection");
+        };
+        assert!(m.message.contains("already finished"), "{}", m.message);
+        assert_eq!(app.pending_mutations, 2);
+    }
+
+    #[test]
     fn cancel_operation_only_for_safe_mutations() {
         let Some(repo) = TestRepo::new() else { return };
         let (mut app, _rx) = app_with(&repo);
@@ -3879,7 +4132,7 @@ mod tests {
         assert!(matches!(
             app.popups.last(),
             Some(Popup::Confirm(p))
-                if matches!(p.action, Some(ConfirmAction::CancelOperation))
+                if matches!(p.action, Some(ConfirmAction::CancelOperation(_)))
         ));
         app.popups.clear();
 
@@ -5072,7 +5325,7 @@ mod tests {
             AsyncSvnNotification::CreatePatch(Ok(d)) => d,
             other => panic!("unexpected: {other:?}"),
         };
-        assert!(diff.contains("Index: Cargo.toml"), "{diff}");
+        assert!(String::from_utf8_lossy(&diff).contains("Index: Cargo.toml"));
         app.handle_async(AsyncSvnNotification::CreatePatch(Ok(diff)));
 
         // one timestamped patch file with the diff; the info popup names it
@@ -5155,7 +5408,7 @@ mod tests {
             AsyncSvnNotification::CreatePatch(Ok(d)) => d,
             other => panic!("unexpected: {other:?}"),
         };
-        assert!(diff.trim().is_empty(), "{diff}");
+        assert!(diff.iter().all(u8::is_ascii_whitespace), "{diff:?}");
         app.handle_async(AsyncSvnNotification::CreatePatch(Ok(diff)));
         // info popup, and no patch file (the dir is not even created)
         let Some(Popup::Msg(m)) = app.popups.last() else {
