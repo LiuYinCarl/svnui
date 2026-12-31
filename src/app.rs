@@ -313,6 +313,9 @@ pub struct App {
     /// A switch succeeded / was queued and its post-switch `svn info` (the
     /// cache commit confirmations display) has not arrived yet.
     switching_until_info: bool,
+    /// Post-switch `svn info` refreshes still in flight (more than one only
+    /// when switches are queued back-to-back).
+    pending_switch_refreshes: usize,
     /// FIFO of `svn add` batches in flight (mutations run serialized, so
     /// notifications arrive in issue order); a failed add un-stages its
     /// paths so they cannot poison the next commit
@@ -383,6 +386,7 @@ impl App {
             operation_id: None,
             next_mutation_id: 1,
             switching_until_info: false,
+            pending_switch_refreshes: 0,
             pending_adds: std::collections::VecDeque::new(),
             pending_removes: std::collections::VecDeque::new(),
             update_preview_pending: false,
@@ -847,8 +851,18 @@ impl App {
     /// execute on the new branch while the confirmation still shows the old
     /// one. Other queued mutations (e.g. auto-add before commit) are safe
     /// because the mutation worker runs them in issue order.
+    fn switch_in_flight(&self) -> bool {
+        self.operation
+            .as_ref()
+            .is_some_and(|(label, _)| label.starts_with("svn switch"))
+            || self
+                .mutation_queue
+                .iter()
+                .any(|(_, label)| label.starts_with("svn switch"))
+    }
+
     fn commit_is_blocked(&self) -> bool {
-        self.switching_until_info
+        self.switching_until_info || self.pending_switch_refreshes > 0 || self.switch_in_flight()
     }
 
     /// `Ctrl+x`: cancel only operations that are safe to abort. Commits and
@@ -2134,6 +2148,7 @@ impl App {
                     // log tab is not visible — it would otherwise show the
                     // previous branch's revisions when opened
                     self.cancel_mine_log();
+                    self.pending_switch_refreshes = self.pending_switch_refreshes.saturating_add(1);
                     self.switching_until_info = true;
                     self.svn.refresh_info();
                     self.svn.status();
@@ -2141,14 +2156,18 @@ impl App {
                     self.pending += 3;
                 }
                 Err(e) => {
-                    self.switching_until_info = false;
+                    self.switching_until_info =
+                        self.pending_switch_refreshes > 0 || self.switch_in_flight();
                     self.show_error(format!("svn switch: {e}"));
                 }
             },
             AsyncSvnNotification::RefreshInfo(result) => {
                 // switch info refresh finished (successfully or not): stop
-                // blocking commits on a stale branch label
-                self.switching_until_info = false;
+                // blocking commits on a stale branch label once every
+                // queued switch/refresh has drained
+                self.pending_switch_refreshes = self.pending_switch_refreshes.saturating_sub(1);
+                self.switching_until_info =
+                    self.pending_switch_refreshes > 0 || self.switch_in_flight();
                 // non-fatal: the switch already reported success, and a
                 // transient `svn info` failure must not kill the app
                 if let Ok(info) = result {

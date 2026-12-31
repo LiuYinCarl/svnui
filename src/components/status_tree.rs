@@ -290,8 +290,12 @@ impl StatusTreeComponent {
 
     pub fn unset_staged(&mut self, paths: &[String]) {
         for p in paths {
-            self.staged.remove(p);
-            self.unstaged.insert(p.clone());
+            // Only an actual removal from the commit set counts as an
+            // explicit exclusion; reverting an unstaged path must not make
+            // a future added-directory expansion skip it.
+            if self.staged.remove(p) {
+                self.unstaged.insert(p.clone());
+            }
         }
         if !paths.is_empty() {
             self.counts_dirty.set(true);

@@ -625,7 +625,7 @@ impl Svn {
                     // out below; an otherwise-empty page therefore means
                     // the real end of history.
                     let range = format!("{before_rev}:0");
-                    let ask = (limit + 1).to_string();
+                    let ask = limit.saturating_add(1).to_string();
                     let mut args = vec!["log", "-v", "-r", &range, "-l", &ask];
                     if stop_on_copy {
                         args.push("--stop-on-copy");
